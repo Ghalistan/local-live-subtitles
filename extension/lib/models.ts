@@ -1,3 +1,7 @@
+import type { ElevenLabsModelInfo } from './elevenlabs';
+import { getGoogleModelBadge, type GoogleModelInfo } from './gemini';
+import type { ProviderKind } from './messages';
+
 export const DEFAULT_SERVER_URL = 'ws://127.0.0.1:8765';
 
 export interface ModelQuantOption {
@@ -28,6 +32,7 @@ export interface CustomModelDefinition {
   description: string;
   repo?: string;
   filename: string;
+  variants?: ModelQuantOption[];
   japaneseOnly?: boolean;
 }
 
@@ -103,6 +108,21 @@ export const BUILTIN_MODELS: readonly ModelEntry[] = [
 
 type ModelFile = { filename: string; bytes: number };
 
+function matchModelVariantId(stem: string, filename: string): string | undefined {
+  if (!filename.startsWith(stem) || !isValidCustomFilename(filename)) return undefined;
+  const suffix = filename.slice(stem.length, -4);
+  // whisper.cpp's unsuffixed GGML release is FP16.
+  return suffix === ''
+    ? 'f16'
+    : /^-(q\d+(?:_[a-z0-9]+)*|f16|f32)$/i.exec(suffix)?.[1]?.toLowerCase();
+}
+
+export function conflictsWithBuiltinModel(filename: string, repo: string): boolean {
+  return BUILTIN_MODELS.some((model) => model.filenameStem
+    && model.repo?.toLowerCase() !== repo.toLowerCase()
+    && matchModelVariantId(model.filenameStem, filename));
+}
+
 export function parseModelVariants(
   model: ModelEntry,
   files: readonly ModelFile[],
@@ -114,12 +134,7 @@ export function parseModelVariants(
     if (!file || typeof file.filename !== 'string') continue;
     if (!Number.isSafeInteger(file.bytes) || file.bytes <= 0) continue;
     const { filename, bytes } = file;
-    if (!filename.startsWith(stem) || !isValidCustomFilename(filename)) continue;
-    const suffix = filename.slice(stem.length, -4);
-    // whisper.cpp's unsuffixed GGML release is FP16.
-    const id = suffix === ''
-      ? 'f16'
-      : /^-(q\d+(?:_[a-z0-9]+)*|f16|f32)$/i.exec(suffix)?.[1]?.toLowerCase();
+    const id = matchModelVariantId(stem, filename);
     if (!id || variants.has(id)) continue;
     const label = id.startsWith('f') ? 'FP' + id.slice(1) : id.toUpperCase();
     variants.set(id, { id, label, filename, bytes, sizeLabel: formatBytes(bytes) });
@@ -177,21 +192,40 @@ const LEGACY_PRESET_MAP: Record<string, { modelId: string; quantId: string }> = 
 
 export function customModelToEntry(custom: CustomModelDefinition): ModelEntry {
   const filename = custom.filename.trim();
-  const isJa =
-    custom.japaneseOnly !== undefined
-      ? custom.japaneseOnly
-      : filename.toLowerCase().includes('kotoba');
+  const defaultVariant = custom.variants?.find((variant) => variant.filename === filename);
   return {
     id: custom.id,
     label: custom.label,
     description: custom.description,
     repo: custom.repo?.trim() || undefined,
-    defaultVariantId: 'custom',
-    japaneseOnly: isJa,
+    defaultVariantId: defaultVariant?.id ?? 'custom',
+    japaneseOnly: custom.japaneseOnly ?? (defaultVariant ? undefined : filename.toLowerCase().includes('kotoba')),
     supportsDirectS2tt: inferCustomDirectS2tt(filename),
     isCustom: true,
-    variants: [{ id: 'custom', label: 'Custom', filename, sizeLabel: 'Custom' }],
+    variants: defaultVariant && custom.variants
+      ? custom.variants
+      : [{ id: 'custom', label: 'Custom', filename, sizeLabel: 'Custom' }],
   };
+}
+
+function sanitizeCustomVariants(raw: unknown): ModelQuantOption[] {
+  if (!Array.isArray(raw)) return [];
+  const variants: ModelQuantOption[] = [];
+  const ids = new Set<string>();
+  const filenames = new Set<string>();
+  for (const variant of raw) {
+    if (!variant || typeof variant !== 'object') continue;
+    const { id, filename, label, sizeLabel } = variant;
+    if (typeof id !== 'string' || !id.trim() || id === 'custom' || ids.has(id)
+      || typeof filename !== 'string' || filename !== filename.trim() || !isValidCustomFilename(filename)
+      || filenames.has(filename)
+      || typeof label !== 'string' || !label.trim()
+      || typeof sizeLabel !== 'string' || !sizeLabel.trim()) continue;
+    ids.add(id);
+    filenames.add(filename);
+    variants.push({ id, filename, label: label.trim(), sizeLabel: sizeLabel.trim() });
+  }
+  return variants;
 }
 
 export function sanitizeCustomModels(raw: unknown): CustomModelDefinition[] {
@@ -219,15 +253,21 @@ export function sanitizeCustomModels(raw: unknown): CustomModelDefinition[] {
         : 'Custom GGML model.';
     const repo = typeof obj.repo === 'string' && obj.repo.trim() ? obj.repo.trim() : undefined;
     const japaneseOnly = typeof obj.japaneseOnly === 'boolean' ? obj.japaneseOnly : undefined;
+    const variants = obj.variants === undefined ? undefined : sanitizeCustomVariants(obj.variants);
+    if (variants && (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.includes('..')
+      || repo.split('/').includes('.') || !variants.some((variant) => variant.filename === filename)
+      || variants.some((variant) => seenFiles.has(variant.filename)
+        || conflictsWithBuiltinModel(variant.filename, repo)))) continue;
 
     seenIds.add(baseId);
-    seenFiles.add(filename);
+    for (const file of variants ?? [{ filename }]) seenFiles.add(file.filename);
     result.push({
       id: baseId,
       label,
       description,
       repo,
       filename,
+      ...(variants ? { variants } : {}),
       ...(japaneseOnly !== undefined ? { japaneseOnly } : {}),
     });
   }
@@ -294,8 +334,8 @@ export function resolveModelSource(
   return {
     filename: variant.filename,
     repo: model.repo,
-    japaneseOnly: model.japaneseOnly,
-    supportsDirectS2tt: Boolean(model.supportsDirectS2tt),
+    japaneseOnly: model.japaneseOnly ?? (model.isCustom ? variant.filename.toLowerCase().includes('kotoba') : undefined),
+    supportsDirectS2tt: model.isCustom ? inferCustomDirectS2tt(variant.filename) : Boolean(model.supportsDirectS2tt),
   };
 }
 
@@ -310,7 +350,10 @@ export function buildFilenameLabelMap(
     }
   }
   for (const custom of customModels) {
-    map.set(custom.filename, custom.label);
+    if (!custom.variants) map.set(custom.filename, custom.label);
+    for (const variant of custom.variants ?? []) {
+      map.set(variant.filename, `${custom.label} (${variant.label})`);
+    }
   }
   return map;
 }
@@ -335,9 +378,9 @@ export function migrateLegacyModelSelection(
 
   if (savedModelId === 'custom' && isValidCustomFilename(legacyCustomFilename)) {
     const cleanFile = legacyCustomFilename.trim();
-    const existing = customModels.find((c) => c.filename === cleanFile);
-    if (existing) {
-      return { modelId: existing.id, quantId: 'custom', customModels };
+    for (const custom of customModels) {
+      const existing = customModelToEntry(custom).variants.find((variant) => variant.filename === cleanFile);
+      if (existing) return { modelId: custom.id, quantId: existing.id, customModels };
     }
     const created: CustomModelDefinition = {
       id: `custom:${cleanFile}`,
@@ -354,7 +397,9 @@ export function migrateLegacyModelSelection(
   if (matched) {
     return {
       modelId: matched.id,
-      quantId: matched.isCustom ? 'custom' : savedQuantId || matched.defaultVariantId,
+      quantId: matched.isCustom
+        ? pickVariantForModel(matched, savedQuantId)?.id ?? matched.defaultVariantId
+        : savedQuantId || matched.defaultVariantId,
       customModels,
     };
   }
@@ -392,3 +437,189 @@ export const LANGUAGES: readonly { code: string; label: string }[] = [
 ];
 
 export const DEFAULT_LANGUAGE = 'ja';
+
+export interface AsrDropdownOption {
+  key: string;
+  provider: ProviderKind;
+  modelId?: string;
+  label: string;
+  description: string;
+  code?: string;
+  badge?: string;
+  badgeTone?: 'ok' | 'live' | 'size';
+  searchText: string;
+}
+
+export interface AsrDropdownGroup {
+  provider: ProviderKind;
+  label: string;
+  options: AsrDropdownOption[];
+}
+
+export interface BuildAsrModelGroupsParams {
+  localModels: readonly ModelEntry[];
+  downloadedFilenames: ReadonlySet<string>;
+  googleModels: readonly GoogleModelInfo[];
+  hasGeminiApiKey: boolean;
+  elevenLabsModels: readonly ElevenLabsModelInfo[];
+  hasElevenLabsApiKey: boolean;
+  hasSonioxApiKey: boolean;
+}
+
+function compareOptionLabels(a: { label: string }, b: { label: string }): number {
+  return a.label.localeCompare(b.label, 'en', { numeric: true, sensitivity: 'base' });
+}
+
+function makeSearchText(parts: readonly (string | undefined)[]): string {
+  return parts.filter(Boolean).join(' ').toLowerCase();
+}
+
+export function buildAsrModelGroups(params: BuildAsrModelGroupsParams): AsrDropdownGroup[] {
+  const localLabel = 'Local';
+  const localOptions: AsrDropdownOption[] = params.localModels
+    .map((model) => {
+      const anySaved = model.variants.some((v) => params.downloadedFilenames.has(v.filename));
+      const defaultOpt = pickVariantForModel(model);
+      const badge = anySaved ? 'Downloaded' : defaultOpt?.sizeLabel;
+      const badgeTone: AsrDropdownOption['badgeTone'] = anySaved
+        ? 'ok'
+        : defaultOpt
+          ? 'size'
+          : undefined;
+      return {
+        key: `local:${model.id}`,
+        provider: 'local' as const,
+        modelId: model.id,
+        label: model.label,
+        description: model.description,
+        badge,
+        badgeTone,
+        searchText: makeSearchText([localLabel, model.label, model.id, model.description]),
+      };
+    })
+    .sort(compareOptionLabels);
+
+  const localGroup: AsrDropdownGroup = {
+    provider: 'local',
+    label: localLabel,
+    options: localOptions,
+  };
+
+  const elevenLabel = 'ElevenLabs';
+  const elevenOptions: AsrDropdownOption[] =
+    params.elevenLabsModels.length > 0
+      ? params.elevenLabsModels
+          .map((model) => {
+            const description = params.hasElevenLabsApiKey
+              ? 'Realtime speech-to-text'
+              : 'API key required · Set in Settings';
+            return {
+              key: `elevenlabs:${model.id}`,
+              provider: 'elevenlabs' as const,
+              modelId: model.id,
+              label: model.displayName,
+              code: model.id,
+              description,
+              badge: params.hasElevenLabsApiKey ? 'Realtime' : 'API key',
+              badgeTone: params.hasElevenLabsApiKey ? ('live' as const) : ('size' as const),
+              searchText: makeSearchText([elevenLabel, model.displayName, model.id, description]),
+            };
+          })
+          .sort(compareOptionLabels)
+      : [
+          {
+            key: 'elevenlabs:default',
+            provider: 'elevenlabs',
+            label: 'ElevenLabs Realtime',
+            description: params.hasElevenLabsApiKey
+              ? 'Provider default realtime model'
+              : 'API key required · Set in Settings',
+            badge: params.hasElevenLabsApiKey ? 'Realtime' : 'API key',
+            badgeTone: params.hasElevenLabsApiKey ? 'live' : 'size',
+            searchText: makeSearchText([
+              elevenLabel,
+              'ElevenLabs Realtime',
+              params.hasElevenLabsApiKey
+                ? 'Provider default realtime model'
+                : 'API key required Set in Settings',
+            ]),
+          },
+        ];
+
+  const googleLabel = 'Google Gemini';
+  const googleOptions: AsrDropdownOption[] =
+    params.googleModels.length > 0
+      ? params.googleModels
+          .map((model) => ({
+            key: `google:${model.id}`,
+            provider: 'google' as const,
+            modelId: model.id,
+            label: model.displayName,
+            code: model.id,
+            description: model.description,
+            badge: getGoogleModelBadge(model.kind),
+            badgeTone: model.transport === 'live' ? ('live' as const) : ('size' as const),
+            searchText: makeSearchText([googleLabel, model.displayName, model.id, model.description]),
+          }))
+          .sort(compareOptionLabels)
+      : [
+          {
+            key: 'google:default',
+            provider: 'google',
+            label: 'Google Gemini',
+            description: params.hasGeminiApiKey
+              ? 'Refresh to load speech-capable models'
+              : 'API key required · Set in Settings',
+            badge: params.hasGeminiApiKey ? 'Cloud' : 'API key',
+            badgeTone: 'size',
+            searchText: makeSearchText([
+              googleLabel,
+              params.hasGeminiApiKey
+                ? 'Refresh to load speech-capable models'
+                : 'API key required Set in Settings',
+            ]),
+          },
+        ];
+
+  const sonioxLabel = 'Soniox';
+  const sonioxDescription = params.hasSonioxApiKey
+    ? 'Cloud realtime speech-to-text'
+    : 'API key required · Set in Settings';
+  const sonioxOptions: AsrDropdownOption[] = [
+    {
+      key: 'soniox:realtime',
+      provider: 'soniox',
+      label: 'Soniox Realtime',
+      description: sonioxDescription,
+      badge: params.hasSonioxApiKey ? 'Realtime' : 'API key',
+      badgeTone: params.hasSonioxApiKey ? 'live' : 'size',
+      searchText: makeSearchText([sonioxLabel, 'Soniox Realtime', sonioxDescription]),
+    },
+  ];
+
+  const cloudGroups: AsrDropdownGroup[] = (
+    [
+      { provider: 'elevenlabs', label: elevenLabel, options: elevenOptions },
+      { provider: 'google', label: googleLabel, options: googleOptions },
+      { provider: 'soniox', label: sonioxLabel, options: sonioxOptions },
+    ] satisfies AsrDropdownGroup[]
+  ).sort(compareOptionLabels);
+
+  return [localGroup, ...cloudGroups];
+}
+
+export function filterAsrModelGroups(
+  groups: readonly AsrDropdownGroup[],
+  query: string,
+): AsrDropdownGroup[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...groups];
+  const filtered: AsrDropdownGroup[] = [];
+  for (const group of groups) {
+    const options = group.options.filter((option) => option.searchText.includes(q));
+    if (options.length > 0) {
+      filtered.push({ ...group, options });
+    }
+  }
+  return filtered;
+}

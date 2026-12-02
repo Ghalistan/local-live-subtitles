@@ -12,10 +12,24 @@ export type CloudProvider = (typeof CLOUD_PROVIDERS)[number]['id'];
 export type SpeechProvider = Exclude<CloudProvider, 'google'>;
 export type ProviderKind = 'local' | CloudProvider;
 export type DeviceKind = 'vulkan' | 'metal' | CloudProvider | null;
-export type TranslatorEngine = 'disabled' | 'hy-mt3';
+export type TranslatorEngine = 'disabled' | 'asr' | 'hy-mt3';
+export type RunnerBackend = 'auto' | 'vulkan' | 'cuda' | 'metal' | 'cpu';
 export type VadModel = 'silero-v5' | 'rms';
 export type EndpointMechanism = 'silence-balanced' | 'silence-fast' | 'fixed-window';
 export type DiarizationModel = 'disabled' | 'nemotron-sortformer';
+
+export interface RunnerStatus {
+  id: string;
+  label: string;
+  roles: string[];
+  bundled: boolean;
+  installed: boolean;
+  managed: boolean;
+  activeBackend?: string;
+  version?: string;
+  bytes?: number;
+  supportedBackends: string[];
+}
 
 export const DEFAULT_TRANSLATOR_ENGINE: TranslatorEngine = 'disabled';
 export const DEFAULT_VAD_MODEL: VadModel = 'silero-v5';
@@ -39,7 +53,45 @@ export const DIARIZATION_MODELS: readonly { id: DiarizationModel; label: string 
 ];
 
 export function sanitizeTranslatorEngine(raw: unknown): TranslatorEngine {
-  return raw === 'hy-mt3' ? 'hy-mt3' : 'disabled';
+  if (raw === 'asr' || raw === 'hy-mt3') return raw;
+  return 'disabled';
+}
+
+export function resolveEffectiveTranslatorEngine(
+  chosen: TranslatorEngine,
+  opts: { supportsDirectS2tt: boolean; translateOnly?: boolean },
+): TranslatorEngine {
+  if (opts.translateOnly) return 'asr';
+  if (chosen === 'asr' && !opts.supportsDirectS2tt) return 'disabled';
+  return chosen;
+}
+
+export function sanitizeRunnerBackend(raw: unknown): RunnerBackend {
+  if (raw === 'vulkan' || raw === 'cuda' || raw === 'metal' || raw === 'cpu') {
+    return raw;
+  }
+  return 'auto';
+}
+
+export function formatRunnerBackendLabel(backend: string): string {
+  switch (backend.trim().toLowerCase()) {
+    case 'auto':
+      return 'Auto';
+    case 'vulkan':
+      return 'Vulkan';
+    case 'cuda':
+      return 'CUDA';
+    case 'metal':
+      return 'Metal';
+    case 'cpu':
+      return 'CPU';
+    case 'custom':
+      return 'Custom';
+    case 'path':
+      return 'PATH';
+    default:
+      return backend;
+  }
 }
 
 export function sanitizeVadModel(raw: unknown): VadModel {
@@ -76,6 +128,8 @@ export interface SubtitleStyle {
   textColor: string;
   bgColor: string;
   bgOpacity: number;
+  maxLines: number;
+  lineExpireSec: number;
 }
 
 export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = {
@@ -83,6 +137,8 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = {
   textColor: '#ffffff',
   bgColor: '#000000',
   bgOpacity: 78,
+  maxLines: 3,
+  lineExpireSec: 4,
 };
 
 function isHexColor(value: unknown): value is string {
@@ -98,12 +154,22 @@ export function sanitizeSubtitleStyle(raw?: Partial<SubtitleStyle> | null): Subt
     typeof raw?.bgOpacity === 'number' && Number.isFinite(raw.bgOpacity)
       ? Math.round(Math.min(100, Math.max(0, raw.bgOpacity)))
       : DEFAULT_SUBTITLE_STYLE.bgOpacity;
+  const maxLines =
+    typeof raw?.maxLines === 'number' && Number.isFinite(raw.maxLines)
+      ? Math.round(Math.min(5, Math.max(1, raw.maxLines)))
+      : DEFAULT_SUBTITLE_STYLE.maxLines;
+  const lineExpireSec =
+    typeof raw?.lineExpireSec === 'number' && Number.isFinite(raw.lineExpireSec)
+      ? Math.round(Math.min(15, Math.max(1, raw.lineExpireSec)))
+      : DEFAULT_SUBTITLE_STYLE.lineExpireSec;
 
   return {
     fontSize,
     textColor: isHexColor(raw?.textColor) ? raw.textColor : DEFAULT_SUBTITLE_STYLE.textColor,
     bgColor: isHexColor(raw?.bgColor) ? raw.bgColor : DEFAULT_SUBTITLE_STYLE.bgColor,
     bgOpacity,
+    maxLines,
+    lineExpireSec,
   };
 }
 
@@ -205,6 +271,11 @@ export interface ExtensionState {
   lastText: string;
 }
 
+export type ModelCatalogUpdate =
+  | { action: 'add'; model: CustomModelDefinition }
+  | { action: 'remove'; id: string }
+  | { action: 'set-builtin-visibility'; id: string; visible: boolean };
+
 export type PopupToBackgroundMessage =
   | { type: 'GET_STATE' }
   | {
@@ -250,25 +321,17 @@ export type PopupToBackgroundMessage =
   | { type: 'SET_GOOGLE_TARGET_LANGUAGE'; targetLanguage: string }
   | { type: 'SET_TRANSLATOR_ENGINE'; translatorEngine: TranslatorEngine }
   | { type: 'SET_TRANSLATOR_TARGET_LANGUAGE'; targetLanguage: string }
-  | { type: 'SET_VAD_ENDPOINTING'; enabled: boolean }
-  | { type: 'SET_VAD_MODEL'; vadModel: VadModel }
+  | { type: 'SET_SPEECH_DETECTION'; model: VadModel | 'disabled' }
   | { type: 'SET_ENDPOINT_MECHANISM'; endpointMechanism: EndpointMechanism }
   | { type: 'SET_DIARIZATION_MODEL'; diarizationModel: DiarizationModel }
   | { type: 'SET_FURIGANA'; enabled: boolean }
   | { type: 'SET_STYLE'; style: SubtitleStyle }
   | { type: 'SET_SERVER_URL'; serverUrl: string }
+  | { type: 'SET_MODEL_CATALOG'; update: ModelCatalogUpdate }
   | {
-      type: 'SET_MODEL_CATALOG';
-      hiddenModelIds: string[];
-      customModels: CustomModelDefinition[];
-    }
-  | {
-      type: 'DOWNLOAD_MODEL';
-      source: NativeModelSource;
-      serverUrl?: string;
-    }
-  | {
-      type: 'DOWNLOAD_TRANSLATOR';
+      type: 'INSTALL_RUNNER';
+      runner: string;
+      backend?: RunnerBackend;
       serverUrl?: string;
     }
   | { type: 'CANCEL_DOWNLOAD' };
@@ -323,8 +386,8 @@ export type BackgroundToOffscreenMessage =
   | { type: 'OFFSCREEN_SET_DIARIZATION'; enabled: boolean; model?: DiarizationModel }
   | { type: 'OFFSCREEN_STOP' };
 
-export const MAX_OVERLAY_LINES = 3;
-export const LINE_EXPIRE_MS = 8000;
+export const MAX_OVERLAY_LINES = DEFAULT_SUBTITLE_STYLE.maxLines;
+export const LINE_EXPIRE_MS = DEFAULT_SUBTITLE_STYLE.lineExpireSec * 1000;
 
 export interface SubtitleLine {
   id: number;
@@ -333,6 +396,21 @@ export interface SubtitleLine {
   speakers?: number[];
   isFinal: boolean;
   updatedAt: number;
+}
+
+export function pruneExpiredSubtitleLines(
+  lines: readonly SubtitleLine[],
+  now: number,
+  expireMs: number,
+  maxLines?: number,
+): SubtitleLine[] {
+  const active = lines.filter(
+    (line) => !line.isFinal || now - line.updatedAt < expireMs,
+  );
+  if (maxLines !== undefined && active.length > maxLines) {
+    return active.slice(active.length - maxLines);
+  }
+  return active;
 }
 
 export function pushSubtitleLine(

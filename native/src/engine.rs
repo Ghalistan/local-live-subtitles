@@ -3,7 +3,10 @@ use crate::diarizer::NemotronDiarizer;
 use crate::models::{
     DEFAULT_FILENAME, DEFAULT_REPO, ensure_diarizer_file, ensure_file_by_source, ensure_vad_file,
 };
-use crate::translator::{HyMt3Server, ensure_hy_mt3_model, ensure_llama_server_binary};
+use crate::runners::{
+    RunnerBackend, ensure_llama_server_binary, ensure_onnx_runtime_library, installed_llama_is_cpu,
+};
+use crate::translator::{LocalTranslator, TranslatorKind, ensure_hy_mt3_model};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -18,11 +21,50 @@ pub struct LoadedWhisper {
     state: Mutex<WhisperState>,
 }
 
+pub struct AsrResult {
+    pub text: String,
+    pub raw_text: String,
+    pub detected_language: Option<String>,
+    pub ms: u128,
+}
+
+#[derive(Clone)]
+pub enum LoadedAsrModel {
+    Whisper(Arc<LoadedWhisper>),
+}
+
+impl LoadedAsrModel {
+    pub async fn transcribe(
+        &self,
+        samples: Vec<f32>,
+        language: Option<String>,
+        translate: bool,
+    ) -> Result<AsrResult, String> {
+        match self {
+            Self::Whisper(model) => {
+                let model_clone = Arc::clone(model);
+                tokio::task::spawn_blocking(move || {
+                    transcribe(&model_clone, &samples, language.as_deref(), translate).map(
+                        |(text, raw_text, ms)| AsrResult {
+                            text,
+                            raw_text,
+                            detected_language: None,
+                            ms,
+                        },
+                    )
+                })
+                .await
+                .map_err(|e| format!("Whisper task panicked: {e}"))?
+            }
+        }
+    }
+}
+
 pub struct AsrEngine {
     models: tokio::sync::Mutex<HashMap<String, Arc<LoadedWhisper>>>,
     vad: tokio::sync::Mutex<Option<Arc<Mutex<WhisperVadContext>>>>,
     diarizer: tokio::sync::Mutex<Option<Arc<NemotronDiarizer>>>,
-    translator: tokio::sync::Mutex<Option<Arc<HyMt3Server>>>,
+    translator: tokio::sync::Mutex<Option<Arc<LocalTranslator>>>,
 }
 
 impl AsrEngine {
@@ -35,25 +77,31 @@ impl AsrEngine {
         }
     }
 
-    pub async fn get_or_start_hy_mt3<F>(
+    pub async fn get_or_start_translator<F>(
         &self,
+        kind: TranslatorKind,
         mut on_progress: F,
-    ) -> Result<Arc<HyMt3Server>, String>
+    ) -> Result<Arc<LocalTranslator>, String>
     where
         F: FnMut(Option<u8>, String, Option<u64>) + Send,
     {
         let mut guard = self.translator.lock().await;
         if let Some(existing) = guard.as_ref()
             && existing.is_alive()
+            && existing.kind() == kind
         {
             return Ok(Arc::clone(existing));
         }
+        guard.take();
 
-        let exe = ensure_llama_server_binary(&mut on_progress).await?;
-        let model = ensure_hy_mt3_model(&mut on_progress).await?;
+        let exe = ensure_llama_server_binary(RunnerBackend::Auto, false, &mut on_progress).await?;
+        let model = match kind {
+            TranslatorKind::HyMt3 => ensure_hy_mt3_model(&mut on_progress).await?,
+        };
         on_progress(None, "Loading Hy-MT3-1.8B onto GPU...".to_string(), None);
 
-        let server = HyMt3Server::start(&exe, &model).await?;
+        let server =
+            LocalTranslator::start(kind, &exe, &model, installed_llama_is_cpu()).await?;
         let arc = Arc::new(server);
         *guard = Some(Arc::clone(&arc));
         Ok(arc)
@@ -102,7 +150,10 @@ impl AsrEngine {
         }
     }
 
-    pub async fn get_or_load_diarizer<F>(&self, on_progress: F) -> Result<Arc<NemotronDiarizer>, String>
+    pub async fn get_or_load_diarizer<F>(
+        &self,
+        mut on_progress: F,
+    ) -> Result<Arc<NemotronDiarizer>, String>
     where
         F: FnMut(Option<u8>, String, Option<u64>) + Send,
     {
@@ -111,10 +162,12 @@ impl AsrEngine {
             return Ok(Arc::clone(existing));
         }
 
-        let path = ensure_diarizer_file(on_progress).await?;
-        let session = tokio::task::spawn_blocking(move || NemotronDiarizer::load(&path))
-            .await
-            .map_err(|e| format!("Diarizer load task panicked: {e}"))??;
+        let ort_path = ensure_onnx_runtime_library(false, &mut on_progress).await?;
+        let model_path = ensure_diarizer_file(|p, l, bps| on_progress(p, l, bps)).await?;
+        let session =
+            tokio::task::spawn_blocking(move || NemotronDiarizer::load(&model_path, &ort_path))
+                .await
+                .map_err(|e| format!("Diarizer load task panicked: {e}"))??;
 
         let arc = Arc::new(session);
         *guard = Some(Arc::clone(&arc));
@@ -173,6 +226,22 @@ impl AsrEngine {
         Ok((eff_name.to_string(), arc))
     }
 
+    pub async fn get_or_load_asr_model<F>(
+        &self,
+        filename: &str,
+        repo: Option<&str>,
+        url: Option<&str>,
+        on_progress: F,
+    ) -> Result<(String, LoadedAsrModel), String>
+    where
+        F: FnMut(Option<u8>, String, Option<u64>) + Send,
+    {
+        let (name, model) = self
+            .get_or_load_model(filename, repo, url, on_progress)
+            .await?;
+        Ok((name, LoadedAsrModel::Whisper(model)))
+    }
+
     pub async fn unload_model(&self, filename: &str) {
         let mut guard = self.models.lock().await;
         guard.remove(filename);
@@ -180,6 +249,15 @@ impl AsrEngine {
 
     pub async fn unload_hy_mt3(&self) {
         let mut guard = self.translator.lock().await;
+        guard.take();
+    }
+
+    pub async fn stop_llama_processes(&self) {
+        self.unload_hy_mt3().await;
+    }
+
+    pub async fn stop_onnx_processes(&self) {
+        let mut guard = self.diarizer.lock().await;
         guard.take();
     }
 

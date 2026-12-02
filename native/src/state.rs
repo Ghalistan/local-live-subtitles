@@ -2,9 +2,11 @@ use crate::furigana::FuriganaToken;
 use eframe::egui;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 const MAX_HISTORY_LINES: usize = 120;
+const MAX_NETWORK_LOG_ENTRIES: usize = 200;
 pub const DEFAULT_PORT: u16 = 8765;
 
 pub fn parse_port_input(raw: &str) -> Result<u16, String> {
@@ -35,6 +37,15 @@ pub struct TranscriptLine {
     pub ms: u128,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkLogEntry {
+    pub elapsed: Duration,
+    pub operation: String,
+    pub outcome: String,
+    pub duration: Option<Duration>,
+    pub is_error: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct StateSnapshot {
     pub server_addr: String,
@@ -58,6 +69,8 @@ struct UiState {
     activity: String,
     interim: Option<TranscriptLine>,
     history: VecDeque<TranscriptLine>,
+    started_at: Instant,
+    network_log: VecDeque<NetworkLogEntry>,
     window_open: bool,
     close_window_requested: bool,
     quit_requested: bool,
@@ -84,6 +97,8 @@ impl SharedState {
                 activity: "Waiting for browser extension...".to_string(),
                 interim: None,
                 history: VecDeque::with_capacity(MAX_HISTORY_LINES),
+                started_at: Instant::now(),
+                network_log: VecDeque::new(),
                 window_open: !cfg!(target_os = "linux"),
                 close_window_requested: false,
                 quit_requested: false,
@@ -141,6 +156,10 @@ impl SharedState {
 
     fn wake(&self) {
         self.tray_notify.notify_one();
+        self.repaint();
+    }
+
+    fn repaint(&self) {
         let ctx = self.inner.lock().ok().and_then(|g| g.egui_ctx.clone());
         if let Some(ctx) = ctx {
             ctx.request_repaint();
@@ -204,6 +223,44 @@ impl SharedState {
             guard.history.clear();
         }
         self.wake();
+    }
+
+    /// Records diagnostic metadata. Callers supply operation and outcome text safe to copy.
+    pub fn log_network(
+        &self,
+        operation: impl Into<String>,
+        outcome: impl Into<String>,
+        duration: Option<Duration>,
+        is_error: bool,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let elapsed = guard.started_at.elapsed();
+            if guard.network_log.len() == MAX_NETWORK_LOG_ENTRIES {
+                guard.network_log.pop_front();
+            }
+            guard.network_log.push_back(NetworkLogEntry {
+                elapsed,
+                operation: operation.into(),
+                outcome: outcome.into(),
+                duration,
+                is_error,
+            });
+        }
+        self.repaint();
+    }
+
+    pub fn network_log(&self) -> Vec<NetworkLogEntry> {
+        self.inner
+            .lock()
+            .map(|guard| guard.network_log.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_network_log(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.network_log.clear();
+        }
+        self.repaint();
     }
 
     pub fn toggle_window(&self) {
@@ -303,6 +360,35 @@ mod tests {
 
         state.clear_history();
         assert!(state.snapshot().history.is_empty());
+    }
+
+    #[test]
+    fn keeps_recent_network_entries_and_clears_them_separately() {
+        let state = SharedState::new("127.0.0.1:8765".into());
+        let writer = state.clone();
+        let duration = Some(Duration::from_millis(42));
+        state.push_transcript("Subtitle".into(), Vec::new(), Vec::new(), true, 50);
+        for i in 0..=MAX_NETWORK_LOG_ENTRIES {
+            writer.log_network(format!("Request {i}"), "HTTP 401", duration, true);
+        }
+
+        let entries = state.network_log();
+        assert_eq!(entries.len(), MAX_NETWORK_LOG_ENTRIES);
+        assert_eq!(entries[0].operation, "Request 1");
+        assert!(
+            entries
+                .windows(2)
+                .all(|pair| pair[0].elapsed <= pair[1].elapsed)
+        );
+        let last = entries.last().unwrap();
+        assert_eq!(last.operation, format!("Request {MAX_NETWORK_LOG_ENTRIES}"));
+        assert_eq!(last.outcome, "HTTP 401");
+        assert_eq!(last.duration, duration);
+        assert!(last.is_error);
+
+        state.clear_network_log();
+        assert!(writer.network_log().is_empty());
+        assert_eq!(state.snapshot().history.len(), 1);
     }
 
     #[test]

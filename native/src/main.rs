@@ -7,6 +7,7 @@ mod furigana;
 mod gemini;
 mod models;
 mod pipeline;
+mod runners;
 mod state;
 mod translator;
 #[cfg(target_os = "linux")]
@@ -17,7 +18,7 @@ use audio::{SpeechChunk, SpeechSegmenter, pcm_i16_le_to_f32};
 use cloud_speech::{CloudSpeechEvent, CloudSpeechProvider, CloudSpeechTranscript};
 use diarizer::{NemotronDiarizer, SpeakerTimeline};
 use elevenlabs::{ElevenLabsModelInfo, fetch_elevenlabs_models};
-use engine::{AsrEngine, transcribe};
+use engine::AsrEngine;
 use furigana::{FuriganaToken, annotate_furigana};
 use futures_util::{SinkExt, StreamExt};
 use gemini::{
@@ -32,6 +33,10 @@ use pipeline::{
     DiarizationModel, EndpointMechanism, LiveSpeechGate, PipelineConfig, VadModel, VadStage,
     build_segmenter_config, feed_diarizer_hop, resolve_chunk_speakers,
 };
+use runners::{
+    RunnerBackend, RunnerId, RunnerStatus, delete_runner, ensure_llama_server_binary,
+    ensure_onnx_runtime_library, has_llama_server_binary, list_runner_statuses,
+};
 use serde::{Deserialize, Serialize};
 use state::SharedState;
 use std::collections::VecDeque;
@@ -41,9 +46,7 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
-use translator::{
-    HyMt3Server, ensure_hy_mt3_model, ensure_llama_server_binary, has_llama_server_binary,
-};
+use translator::{LocalTranslator, TranslatorKind, ensure_hy_mt3_model};
 
 const DEFAULT_ADDR: &str = "127.0.0.1:8765";
 const GPU_BACKEND: &str = if cfg!(target_os = "macos") {
@@ -62,6 +65,13 @@ enum ClientMessage {
         api_key: String,
     },
     ListElevenLabsModels,
+    TestCloudConnection {
+        provider: String,
+        #[serde(rename = "apiKey")]
+        api_key: String,
+        #[serde(rename = "elevenLabsModelId", default)]
+        eleven_labs_model_id: Option<String>,
+    },
     DownloadModel {
         filename: String,
         #[serde(default)]
@@ -70,6 +80,14 @@ enum ClientMessage {
         url: Option<String>,
     },
     DownloadTranslator,
+    InstallRunner {
+        runner: String,
+        #[serde(default)]
+        backend: Option<String>,
+    },
+    DeleteRunner {
+        runner: String,
+    },
     CancelDownload,
     DeleteModel {
         filename: String,
@@ -136,6 +154,7 @@ enum ServerMessage {
         hy_mt3_bytes: Option<u64>,
         #[serde(rename = "hyMt3Ready")]
         hy_mt3_ready: bool,
+        runners: Vec<RunnerStatus>,
     },
     GoogleModels {
         models: Vec<GoogleModelInfo>,
@@ -143,6 +162,7 @@ enum ServerMessage {
     ElevenLabsModels {
         models: Vec<ElevenLabsModelInfo>,
     },
+    CloudConnectionOk,
     Downloaded {
         filename: String,
     },
@@ -189,6 +209,7 @@ struct InferSlot {
 
 struct TranslateJob {
     text: String,
+    source_lang: Option<String>,
     speakers: Vec<u8>,
     is_final: bool,
 }
@@ -258,7 +279,7 @@ fn stop_active_session(session: &mut Option<ActiveSession>) {
 }
 
 fn spawn_hy_mt3_worker(
-    translator: Arc<HyMt3Server>,
+    translator: Arc<LocalTranslator>,
     target_lang: String,
     allow_furigana: bool,
     ui_state: SharedState,
@@ -327,7 +348,7 @@ fn spawn_hy_mt3_worker(
             let ctx_slice: Vec<String> = context.iter().cloned().collect();
             let started = Instant::now();
             match translator
-                .translate(&job.text, &target_lang, &ctx_slice)
+                .translate(&job.text, job.source_lang.as_deref(), &target_lang, &ctx_slice)
                 .await
             {
                 Ok(translated) => {
@@ -404,14 +425,14 @@ async fn prepare_hy_mt3(
     active_label: &str,
     ui_state: &SharedState,
     out_tx: &mpsc::UnboundedSender<Message>,
-) -> Result<Arc<HyMt3Server>, String> {
+) -> Result<Arc<LocalTranslator>, String> {
     ui_state.set_status(
         "Loading",
         Some(active_label.to_string()),
         "Preparing Hy-MT3-1.8B translator...",
     );
     engine
-        .get_or_start_hy_mt3(move |progress, label, bytes_per_sec| {
+        .get_or_start_translator(TranslatorKind::HyMt3, move |progress, label, bytes_per_sec| {
             ui_state.set_activity(label.clone());
             send_json(
                 out_tx,
@@ -456,6 +477,7 @@ fn send_live_transcript(
 
     let TranslateJob {
         text,
+        source_lang: _,
         speakers,
         is_final,
     } = job;
@@ -560,7 +582,12 @@ fn handle_google_live_payload(
             .unwrap_or_default();
         for (text, is_final) in events {
             send_live_transcript(
-                TranslateJob { text, speakers: speakers.clone(), is_final },
+                TranslateJob {
+                    text,
+                    source_lang: None,
+                    speakers: speakers.clone(),
+                    is_final,
+                },
                 allow_furigana,
                 worker_state,
                 worker_tx,
@@ -632,7 +659,12 @@ where
                         send_json(out_tx, &ServerMessage::Activity { activity: "Streaming subtitles".into() });
                     }
                     send_live_transcript(
-                        TranslateJob { text, speakers: speakers.clone(), is_final },
+                        TranslateJob {
+                            text,
+                            source_lang: None,
+                            speakers: speakers.clone(),
+                            is_final,
+                        },
                         allow_furigana,
                         ui_state,
                         out_tx,
@@ -657,6 +689,61 @@ fn send_json(tx: &mpsc::UnboundedSender<Message>, msg: &ServerMessage) {
     if let Ok(json) = serde_json::to_string(msg) {
         let _ = tx.send(Message::Text(json.into()));
     }
+}
+
+enum NetworkErrorDetail {
+    Summary,
+    SafeMessage,
+}
+
+struct NetworkRequest<'a> {
+    state: &'a SharedState,
+    operation: &'a str,
+    started: Instant,
+    finished: bool,
+}
+
+impl Drop for NetworkRequest<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.state.log_network(
+                self.operation,
+                "Cancelled",
+                Some(self.started.elapsed()),
+                false,
+            );
+        }
+    }
+}
+
+async fn log_network_request<T>(
+    state: &SharedState,
+    operation: &str,
+    detail: NetworkErrorDetail,
+    request: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let mut entry = NetworkRequest {
+        state,
+        operation,
+        started: Instant::now(),
+        finished: false,
+    };
+    state.log_network(operation, "Started", None, false);
+    let result = request.await;
+    // Only record messages built from trusted, allowlisted diagnostics.
+    let outcome = match &result {
+        Ok(_) => "Succeeded",
+        Err(message) if matches!(detail, NetworkErrorDetail::SafeMessage) => message,
+        Err(_) => "Failed",
+    };
+    state.log_network(
+        operation,
+        outcome,
+        Some(entry.started.elapsed()),
+        result.is_err(),
+    );
+    entry.finished = true;
+    result
 }
 
 enum CancellableOutcome<T> {
@@ -701,6 +788,7 @@ async fn send_models_list(tx: &mpsc::UnboundedSender<Message>, engine: &AsrEngin
             let loaded = engine.loaded_filenames().await;
             let hy_mt3_bytes = hy_mt3_model_bytes().await;
             let hy_mt3_ready = hy_mt3_bytes.is_some() && has_llama_server_binary();
+            let runners = list_runner_statuses().await;
             send_json(
                 tx,
                 &ServerMessage::Models {
@@ -709,6 +797,7 @@ async fn send_models_list(tx: &mpsc::UnboundedSender<Message>, engine: &AsrEngin
                     loaded,
                     hy_mt3_bytes,
                     hy_mt3_ready,
+                    runners,
                 },
             );
         }
@@ -856,6 +945,7 @@ async fn handle_client(
     let ws_stream = match tokio_tungstenite::accept_async(stream).await {
         Ok(ws) => ws,
         Err(err) => {
+            ui_state.log_network("Browser WebSocket", "Handshake failed", None, true);
             eprintln!("[server] WebSocket handshake failed: {err}");
             return;
         }
@@ -919,14 +1009,51 @@ async fn handle_client(
                         send_models_list(&out_tx, &engine).await;
                     }
                     Ok(ClientMessage::ListGoogleModels { api_key }) => {
-                        match fetch_google_models(&api_key).await {
+                        match log_network_request(
+                            &ui_state,
+                            "Gemini · GET /v1beta/models",
+                            NetworkErrorDetail::Summary,
+                            fetch_google_models(&api_key),
+                        )
+                        .await
+                        {
                             Ok(models) => send_json(&out_tx, &ServerMessage::GoogleModels { models }),
                             Err(error) => send_json(&out_tx, &ServerMessage::Error { error }),
                         }
                     }
                     Ok(ClientMessage::ListElevenLabsModels) => {
-                        match fetch_elevenlabs_models().await {
+                        match log_network_request(
+                            &ui_state,
+                            "ElevenLabs · GET realtime model reference",
+                            NetworkErrorDetail::Summary,
+                            fetch_elevenlabs_models(),
+                        )
+                        .await
+                        {
                             Ok(models) => send_json(&out_tx, &ServerMessage::ElevenLabsModels { models }),
+                            Err(error) => send_json(&out_tx, &ServerMessage::Error { error }),
+                        }
+                    }
+                    Ok(ClientMessage::TestCloudConnection {
+                        provider,
+                        api_key,
+                        eleven_labs_model_id,
+                    }) => {
+                        let result = match CloudSpeechProvider::from_id(&provider) {
+                            Some(provider) => {
+                                log_network_request(
+                                    &ui_state,
+                                    &format!("{} · Test realtime WebSocket", provider.label()),
+                                    NetworkErrorDetail::SafeMessage,
+                                    provider
+                                        .test_connection(&api_key, eleven_labs_model_id.as_deref()),
+                                )
+                                .await
+                            }
+                            None => Err("Unsupported speech provider.".into()),
+                        };
+                        match result {
+                            Ok(()) => send_json(&out_tx, &ServerMessage::CloudConnectionOk),
                             Err(error) => send_json(&out_tx, &ServerMessage::Error { error }),
                         }
                     }
@@ -947,7 +1074,13 @@ async fn handle_client(
                                 );
                             },
                         );
-                        match run_cancellable(fut, &mut shutdown_rx, &mut ws_source, |msg| {
+                        let download = log_network_request(
+                            &ui_state,
+                            "Model download request",
+                            NetworkErrorDetail::Summary,
+                            fut,
+                        );
+                        match run_cancellable(download, &mut shutdown_rx, &mut ws_source, |msg| {
                             matches!(msg, ClientMessage::CancelDownload)
                         }).await {
                             CancellableOutcome::Disconnected => break 'client,
@@ -974,11 +1107,18 @@ async fn handle_client(
                                     },
                                 );
                             };
-                            ensure_llama_server_binary(&mut emit).await?;
+                            ensure_llama_server_binary(RunnerBackend::Auto, false, &mut emit)
+                                .await?;
                             ensure_hy_mt3_model(&mut emit).await?;
                             Ok::<_, String>(())
                         };
-                        match run_cancellable(fut, &mut shutdown_rx, &mut ws_source, |msg| {
+                        let download = log_network_request(
+                            &ui_state,
+                            "Hy-MT3 download request",
+                            NetworkErrorDetail::Summary,
+                            fut,
+                        );
+                        match run_cancellable(download, &mut shutdown_rx, &mut ws_source, |msg| {
                             matches!(msg, ClientMessage::CancelDownload)
                         }).await {
                             CancellableOutcome::Disconnected => break 'client,
@@ -995,6 +1135,106 @@ async fn handle_client(
                             CancellableOutcome::Done(Err(error)) => {
                                 send_json(&out_tx, &ServerMessage::Error { error });
                             }
+                        }
+                    }
+                    Ok(ClientMessage::InstallRunner { runner, backend }) => {
+                        let Some(runner_id) = RunnerId::from_id(&runner) else {
+                            send_json(
+                                &out_tx,
+                                &ServerMessage::Error {
+                                    error: format!("Unknown runner '{runner}'."),
+                                },
+                            );
+                            continue;
+                        };
+                        if runner_id.is_bundled() {
+                            send_json(
+                                &out_tx,
+                                &ServerMessage::Error {
+                                    error: format!(
+                                        "{} is built in and managed automatically.",
+                                        runner_id.label()
+                                    ),
+                                },
+                            );
+                            continue;
+                        }
+                        let parsed_backend = RunnerBackend::parse(backend.as_deref());
+                        match runner_id {
+                            RunnerId::WhisperBuiltin => unreachable!(),
+                            RunnerId::LlamaCpp => engine.stop_llama_processes().await,
+                            RunnerId::OnnxRuntime => engine.stop_onnx_processes().await,
+                        }
+                        let tx_prog = out_tx.clone();
+                        let fut = async move {
+                            let mut emit = move |progress, label, bytes_per_sec| {
+                                send_json(
+                                    &tx_prog,
+                                    &ServerMessage::Progress {
+                                        progress,
+                                        label,
+                                        bytes_per_sec,
+                                    },
+                                );
+                            };
+                            match runner_id {
+                                RunnerId::WhisperBuiltin => unreachable!(),
+                                RunnerId::LlamaCpp => {
+                                    ensure_llama_server_binary(parsed_backend, true, &mut emit)
+                                        .await?;
+                                }
+                                RunnerId::OnnxRuntime => {
+                                    ensure_onnx_runtime_library(true, &mut emit).await?;
+                                }
+                            }
+                            Ok::<_, String>(())
+                        };
+                        let op_label = format!("Runner install ({})", runner_id.id());
+                        let download = log_network_request(
+                            &ui_state,
+                            &op_label,
+                            NetworkErrorDetail::Summary,
+                            fut,
+                        );
+                        match run_cancellable(download, &mut shutdown_rx, &mut ws_source, |msg| {
+                            matches!(msg, ClientMessage::CancelDownload)
+                        })
+                        .await
+                        {
+                            CancellableOutcome::Disconnected => break 'client,
+                            CancellableOutcome::Cancelled => continue,
+                            CancellableOutcome::Done(Ok(())) => {
+                                send_json(
+                                    &out_tx,
+                                    &ServerMessage::Downloaded {
+                                        filename: format!("runner:{}", runner_id.id()),
+                                    },
+                                );
+                                send_models_list(&out_tx, &engine).await;
+                            }
+                            CancellableOutcome::Done(Err(error)) => {
+                                send_json(&out_tx, &ServerMessage::Error { error });
+                            }
+                        }
+                    }
+                    Ok(ClientMessage::DeleteRunner { runner }) => {
+                        let Some(runner_id) = RunnerId::from_id(&runner) else {
+                            send_json(
+                                &out_tx,
+                                &ServerMessage::Error {
+                                    error: format!("Unknown runner '{runner}'."),
+                                },
+                            );
+                            continue;
+                        };
+                        match runner_id {
+                            RunnerId::WhisperBuiltin => {}
+                            RunnerId::LlamaCpp => engine.stop_llama_processes().await,
+                            RunnerId::OnnxRuntime => engine.stop_onnx_processes().await,
+                        }
+                        match delete_runner(runner_id).await {
+                            Ok(()) => send_models_list(&out_tx, &engine).await,
+                            Err(error) => send_json(&out_tx, &ServerMessage::Error { error }),
                         }
                     }
                     Ok(ClientMessage::CancelDownload) => {}
@@ -1124,7 +1364,13 @@ async fn handle_client(
                                         bytes_per_sec: None,
                                     },
                                 );
-                                let ws = cloud_provider.connect(key, &language, model_id).await?;
+                                let ws = log_network_request(
+                                    &ui_state,
+                                    &format!("{label} · Open realtime WebSocket"),
+                                    NetworkErrorDetail::SafeMessage,
+                                    cloud_provider.connect(key, &language, model_id),
+                                )
+                                .await?;
                                 Ok((ws, hy_mt3_server))
                             };
                             let (ws, hy_mt3_server) = match run_cancellable(
@@ -1193,16 +1439,21 @@ async fn handle_client(
                             let task = tokio::spawn(async move {
                                 let translate_sink =
                                     translate_queue.as_deref().zip(translate_notify.as_deref());
-                                stream_cloud_speech(
-                                    cloud_provider,
-                                    ws,
-                                    audio_rx,
-                                    &worker_timeline,
-                                    &worker_samples,
+                                log_network_request(
                                     &worker_state,
-                                    &worker_tx,
-                                    allow_furigana,
-                                    translate_sink,
+                                    &format!("{label} · Realtime transcription stream"),
+                                    NetworkErrorDetail::SafeMessage,
+                                    stream_cloud_speech(
+                                        cloud_provider,
+                                        ws,
+                                        audio_rx,
+                                        &worker_timeline,
+                                        &worker_samples,
+                                        &worker_state,
+                                        &worker_tx,
+                                        allow_furigana,
+                                        translate_sink,
+                                    ),
                                 )
                                 .await
                             });
@@ -1229,48 +1480,13 @@ async fn handle_client(
                                 continue;
                             };
 
-                            let vad_ctx = if pipeline_cfg.enable_vad_endpointing
-                                && pipeline_cfg.vad_model == VadModel::SileroV5
-                            {
-                                let tx_vad = out_tx.clone();
-                                engine
-                                    .get_or_load_vad(move |progress, label, bytes_per_sec| {
-                                        send_json(
-                                            &tx_vad,
-                                            &ServerMessage::Progress {
-                                                progress,
-                                                label,
-                                                bytes_per_sec,
-                                            },
-                                        );
-                                    })
-                                    .await
-                            } else {
-                                None
-                            };
-                            vad_stage.configure(
-                                pipeline_cfg.enable_vad_endpointing,
-                                pipeline_cfg.vad_model,
-                                vad_ctx,
-                            );
-
-                            maybe_start_diarizer(
-                                &engine,
-                                pipeline_cfg.diarization_model,
-                                &speaker_timeline,
-                                0,
-                                &mut diar_tx,
-                                &mut diar_task,
-                                &ui_state,
-                                &out_tx,
-                            )
-                            .await;
-
-                            let target_lang = google_target_language
-                                .unwrap_or_else(|| "same".to_string());
-                            let use_hy_mt3 = (g_model.kind == "transcribe-live"
-                                || g_model.kind == "transcribe")
+                            let use_hy_mt3 = g_model.kind != "translate-live"
                                 && translator_engine.as_deref() == Some("hy-mt3");
+                            let target_lang = if use_hy_mt3 {
+                                "same".to_string()
+                            } else {
+                                google_target_language.unwrap_or_else(|| "same".to_string())
+                            };
                             let source_lang = if language.is_empty() {
                                 "auto".to_string()
                             } else {
@@ -1285,17 +1501,122 @@ async fn handle_client(
                             };
                             let active_label = format!("Google · {}", g_model.display_name);
 
-                            let hy_mt3_server = if use_hy_mt3 {
-                                match prepare_hy_mt3(&engine, &active_label, &ui_state, &out_tx).await {
-                                    Ok(server) => Some(server),
-                                    Err(error) => {
-                                        report_session_error(&ui_state, &out_tx, error);
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                None
+                            let start = async {
+                                let vad_ctx = if pipeline_cfg.enable_vad_endpointing
+                                    && pipeline_cfg.vad_model == VadModel::SileroV5
+                                {
+                                    let tx_vad = out_tx.clone();
+                                    engine
+                                        .get_or_load_vad(move |progress, label, bytes_per_sec| {
+                                            send_json(
+                                                &tx_vad,
+                                                &ServerMessage::Progress {
+                                                    progress,
+                                                    label,
+                                                    bytes_per_sec,
+                                                },
+                                            );
+                                        })
+                                        .await
+                                } else {
+                                    None
+                                };
+
+                                maybe_start_diarizer(
+                                    &engine,
+                                    pipeline_cfg.diarization_model,
+                                    &speaker_timeline,
+                                    0,
+                                    &mut diar_tx,
+                                    &mut diar_task,
+                                    &ui_state,
+                                    &out_tx,
+                                )
+                                .await;
+
+                                let hy_mt3_server = if use_hy_mt3 {
+                                    Some(
+                                        prepare_hy_mt3(&engine, &active_label, &ui_state, &out_tx)
+                                            .await?,
+                                    )
+                                } else {
+                                    None
+                                };
+
+                                let live_ws = if g_model.transport == "live" {
+                                    ui_state.set_status(
+                                        "Loading",
+                                        Some(active_label.clone()),
+                                        "Connecting to Google Gemini...",
+                                    );
+                                    send_json(
+                                        &out_tx,
+                                        &ServerMessage::Progress {
+                                            progress: None,
+                                            label: "Connecting to Google Gemini...".to_string(),
+                                            bytes_per_sec: None,
+                                        },
+                                    );
+                                    Some(
+                                        log_network_request(
+                                            &ui_state,
+                                            "Gemini · Open realtime WebSocket",
+                                            NetworkErrorDetail::Summary,
+                                            connect_google_live(
+                                                &key,
+                                                &g_model,
+                                                &language,
+                                                &target_lang,
+                                            ),
+                                        )
+                                        .await?,
+                                    )
+                                } else {
+                                    None
+                                };
+
+                                Ok::<_, String>((vad_ctx, hy_mt3_server, live_ws))
                             };
+
+                            let (vad_ctx, hy_mt3_server, live_ws) = match run_cancellable(
+                                start,
+                                &mut shutdown_rx,
+                                &mut ws_source,
+                                |msg| matches!(msg, ClientMessage::Stop),
+                            )
+                            .await
+                            {
+                                CancellableOutcome::Done(Ok(ready)) => ready,
+                                CancellableOutcome::Done(Err(error)) => {
+                                    stop_diarizer_worker(&mut diar_tx, &mut diar_task);
+                                    report_session_error(&ui_state, &out_tx, error);
+                                    continue;
+                                }
+                                CancellableOutcome::Cancelled => {
+                                    stop_diarizer_worker(&mut diar_tx, &mut diar_task);
+                                    ui_state.set_status(
+                                        "Idle",
+                                        None,
+                                        "Waiting for browser extension...",
+                                    );
+                                    continue;
+                                }
+                                CancellableOutcome::Disconnected => {
+                                    stop_diarizer_worker(&mut diar_tx, &mut diar_task);
+                                    ui_state.set_status(
+                                        "Idle",
+                                        None,
+                                        "Waiting for browser extension...",
+                                    );
+                                    break 'client;
+                                }
+                            };
+
+                            vad_stage.configure(
+                                pipeline_cfg.enable_vad_endpointing,
+                                pipeline_cfg.vad_model,
+                                vad_ctx,
+                            );
 
                             eprintln!(
                                 "[gemini] start: model={} kind={} transport={} lang={} target={} translator={}",
@@ -1307,178 +1628,156 @@ async fn handle_client(
                                 if use_hy_mt3 { "hy-mt3" } else { "disabled" }
                             );
 
-                            if g_model.transport == "live" {
-                                ui_state.set_status(
-                                    "Loading",
-                                    Some(active_label.clone()),
-                                    "Connecting to Google Gemini...",
-                                );
-                                send_json(
-                                    &out_tx,
-                                    &ServerMessage::Progress {
-                                        progress: None,
-                                        label: "Connecting to Google Gemini...".to_string(),
-                                        bytes_per_sec: None,
-                                    },
-                                );
+                            if let Some(ws) = live_ws {
+                                let (mut g_sink, mut g_stream) = ws.split();
+                                let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                                let output_mode = if g_model.kind == "translate-live" {
+                                    LiveOutputMode::OutputOnly
+                                } else if g_model.kind == "live" && target_lang != "same" {
+                                    LiveOutputMode::OutputOrModelTurn
+                                } else {
+                                    LiveOutputMode::Input
+                                };
+                                let worker_tx = out_tx.clone();
+                                let worker_state = ui_state.clone();
+                                let worker_timeline = Arc::clone(&speaker_timeline);
+                                let worker_samples = Arc::clone(&stream_samples);
 
-                                match connect_google_live(&key, &g_model, &language, &target_lang).await {
-                                    Ok(ws) => {
-                                        let (mut g_sink, mut g_stream) = ws.split();
-                                        let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                                        let output_mode = if g_model.kind == "translate-live" {
-                                            LiveOutputMode::OutputOnly
-                                        } else if g_model.kind == "live" && target_lang != "same" {
-                                            LiveOutputMode::OutputOrModelTurn
-                                        } else {
-                                            LiveOutputMode::Input
-                                        };
-                                        let worker_tx = out_tx.clone();
-                                        let worker_state = ui_state.clone();
-                                        let worker_timeline = Arc::clone(&speaker_timeline);
-                                        let worker_samples = Arc::clone(&stream_samples);
+                                let (translate_queue, translate_notify, translator_task) =
+                                    if let Some(ref server) = hy_mt3_server {
+                                        let (tq, tn, handle) = spawn_hy_mt3_worker(
+                                            Arc::clone(server),
+                                            hy_mt3_target.clone(),
+                                            allow_furigana,
+                                            ui_state.clone(),
+                                            out_tx.clone(),
+                                        );
+                                        (Some(tq), Some(tn), Some(handle))
+                                    } else {
+                                        (None, None, None)
+                                    };
 
-                                        let (translate_queue, translate_notify, translator_task) =
-                                            if let Some(ref server) = hy_mt3_server {
-                                                let (tq, tn, handle) = spawn_hy_mt3_worker(
-                                                    Arc::clone(server),
-                                                    hy_mt3_target.clone(),
-                                                    allow_furigana,
-                                                    ui_state.clone(),
-                                                    out_tx.clone(),
-                                                );
-                                                (Some(tq), Some(tn), Some(handle))
-                                            } else {
-                                                (None, None, None)
-                                            };
+                                let task = tokio::spawn(async move {
+                                    let mut acc = GeminiLiveAccumulator::new(output_mode, 140);
+                                    let mut pcm_buf: Vec<u8> = Vec::with_capacity(8192);
+                                    let mut debug_frames_remaining: u8 = 3;
 
-                                        let task = tokio::spawn(async move {
-                                            let mut acc = GeminiLiveAccumulator::new(output_mode, 140);
-                                            let mut pcm_buf: Vec<u8> = Vec::with_capacity(8192);
-                                            let mut debug_frames_remaining: u8 = 3;
-
-                                            loop {
-                                                tokio::select! {
-                                                    maybe_bytes = audio_rx.recv() => {
-                                                        match maybe_bytes {
-                                                            Some(bytes) => {
-                                                                pcm_buf.extend_from_slice(&bytes);
-                                                                while let Ok(more) = audio_rx.try_recv() {
-                                                                    pcm_buf.extend_from_slice(&more);
-                                                                    if pcm_buf.len() >= 16384 {
-                                                                        break;
-                                                                    }
-                                                                }
-                                                                if pcm_buf.len() >= 4096 {
-                                                                    let payload = encode_realtime_pcm_chunk(&pcm_buf);
-                                                                    pcm_buf.clear();
-                                                                    if g_sink.send(Message::Text(payload.into())).await.is_err() {
-                                                                        break;
-                                                                    }
-                                                                }
+                                    loop {
+                                        tokio::select! {
+                                            maybe_bytes = audio_rx.recv() => {
+                                                match maybe_bytes {
+                                                    Some(bytes) => {
+                                                        pcm_buf.extend_from_slice(&bytes);
+                                                        while let Ok(more) = audio_rx.try_recv() {
+                                                            pcm_buf.extend_from_slice(&more);
+                                                            if pcm_buf.len() >= 16384 {
+                                                                break;
                                                             }
-                                                            None => {
-                                                                if !pcm_buf.is_empty() {
-                                                                    let payload = encode_realtime_pcm_chunk(&pcm_buf);
-                                                                    pcm_buf.clear();
-                                                                    let _ = g_sink.send(Message::Text(payload.into())).await;
-                                                                }
-                                                                let _ = g_sink.close().await;
+                                                        }
+                                                        if pcm_buf.len() >= 4096 {
+                                                            let payload = encode_realtime_pcm_chunk(&pcm_buf);
+                                                            pcm_buf.clear();
+                                                            if g_sink.send(Message::Text(payload.into())).await.is_err() {
                                                                 break;
                                                             }
                                                         }
                                                     }
-                                                    frame = g_stream.next() => {
-                                                        let t_sink = translate_queue
-                                                            .as_deref()
-                                                            .zip(translate_notify.as_deref());
-                                                        match frame {
-                                                            Some(Ok(Message::Text(txt))) => {
-                                                                if let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.as_str())
-                                                                    && handle_google_live_payload(
-                                                                        &val,
-                                                                        &mut acc,
-                                                                        allow_furigana,
-                                                                        &worker_samples,
-                                                                        &worker_timeline,
-                                                                        &worker_state,
-                                                                        &worker_tx,
-                                                                        &mut debug_frames_remaining,
-                                                                        t_sink,
-                                                                    )
-                                                                {
-                                                                    break;
-                                                                }
-                                                            }
-                                                            Some(Ok(Message::Binary(bytes))) => {
-                                                                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                                                                    && handle_google_live_payload(
-                                                                        &val,
-                                                                        &mut acc,
-                                                                        allow_furigana,
-                                                                        &worker_samples,
-                                                                        &worker_timeline,
-                                                                        &worker_state,
-                                                                        &worker_tx,
-                                                                        &mut debug_frames_remaining,
-                                                                        t_sink,
-                                                                    )
-                                                                {
-                                                                    break;
-                                                                }
-                                                            }
-                                                            Some(Ok(Message::Close(frame))) => {
-                                                                let msg = match frame {
-                                                                    Some(f) if !f.reason.is_empty() => format!("Google Gemini Live closed [{}] ({})", f.code, f.reason),
-                                                                    Some(f) => format!("Google Gemini Live closed [{}].", f.code),
-                                                                    None => "Google Gemini Live connection closed.".to_string(),
-                                                                };
-                                                                worker_state.set_status("Error", None, &msg);
-                                                                send_json(&worker_tx, &ServerMessage::Error { error: msg });
-                                                                break;
-                                                            }
-                                                            Some(Ok(_)) => {}
-                                                            Some(Err(err)) => {
-                                                                let msg = format!("Google Gemini Live error: {err}");
-                                                                worker_state.set_status("Error", None, &msg);
-                                                                send_json(&worker_tx, &ServerMessage::Error { error: msg });
-                                                                break;
-                                                            }
-                                                            None => {
-                                                                let msg = "Google Gemini Live connection closed.".to_string();
-                                                                worker_state.set_status("Error", None, &msg);
-                                                                send_json(&worker_tx, &ServerMessage::Error { error: msg });
-                                                                break;
-                                                            }
+                                                    None => {
+                                                        if !pcm_buf.is_empty() {
+                                                            let payload = encode_realtime_pcm_chunk(&pcm_buf);
+                                                            pcm_buf.clear();
+                                                            let _ = g_sink.send(Message::Text(payload.into())).await;
                                                         }
+                                                        let _ = g_sink.close().await;
+                                                        break;
                                                     }
                                                 }
                                             }
-                                        });
+                                            frame = g_stream.next() => {
+                                                let t_sink = translate_queue
+                                                    .as_deref()
+                                                    .zip(translate_notify.as_deref());
+                                                match frame {
+                                                    Some(Ok(Message::Text(txt))) => {
+                                                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.as_str())
+                                                            && handle_google_live_payload(
+                                                                &val,
+                                                                &mut acc,
+                                                                allow_furigana,
+                                                                &worker_samples,
+                                                                &worker_timeline,
+                                                                &worker_state,
+                                                                &worker_tx,
+                                                                &mut debug_frames_remaining,
+                                                                t_sink,
+                                                            )
+                                                        {
+                                                            break;
+                                                        }
+                                                    }
+                                                    Some(Ok(Message::Binary(bytes))) => {
+                                                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                                                            && handle_google_live_payload(
+                                                                &val,
+                                                                &mut acc,
+                                                                allow_furigana,
+                                                                &worker_samples,
+                                                                &worker_timeline,
+                                                                &worker_state,
+                                                                &worker_tx,
+                                                                &mut debug_frames_remaining,
+                                                                t_sink,
+                                                            )
+                                                        {
+                                                            break;
+                                                        }
+                                                    }
+                                                    Some(Ok(Message::Close(frame))) => {
+                                                        let msg = match frame {
+                                                            Some(f) if !f.reason.is_empty() => format!("Google Gemini Live closed [{}] ({})", f.code, f.reason),
+                                                            Some(f) => format!("Google Gemini Live closed [{}].", f.code),
+                                                            None => "Google Gemini Live connection closed.".to_string(),
+                                                        };
+                                                        worker_state.set_status("Error", None, &msg);
+                                                        send_json(&worker_tx, &ServerMessage::Error { error: msg });
+                                                        break;
+                                                    }
+                                                    Some(Ok(_)) => {}
+                                                    Some(Err(err)) => {
+                                                        let msg = format!("Google Gemini Live error: {err}");
+                                                        worker_state.set_status("Error", None, &msg);
+                                                        send_json(&worker_tx, &ServerMessage::Error { error: msg });
+                                                        break;
+                                                    }
+                                                    None => {
+                                                        let msg = "Google Gemini Live connection closed.".to_string();
+                                                        worker_state.set_status("Error", None, &msg);
+                                                        send_json(&worker_tx, &ServerMessage::Error { error: msg });
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
 
-                                        active_session = Some(ActiveSession::GoogleLive {
-                                            audio_tx,
-                                            task,
-                                            translator_task,
-                                        });
-                                        ui_state.set_status(
-                                            "Listening",
-                                            Some(active_label),
-                                            "Waiting for speech...",
-                                        );
-                                        send_json(
-                                            &out_tx,
-                                            &ServerMessage::Ready {
-                                                device: "google",
-                                                filename: g_model.id,
-                                            },
-                                        );
-                                    }
-                                    Err(error) => {
-                                        ui_state.set_status("Error", None, &error);
-                                        send_json(&out_tx, &ServerMessage::Error { error });
-                                    }
-                                }
+                                active_session = Some(ActiveSession::GoogleLive {
+                                    audio_tx,
+                                    task,
+                                    translator_task,
+                                });
+                                ui_state.set_status(
+                                    "Listening",
+                                    Some(active_label),
+                                    "Waiting for speech...",
+                                );
+                                send_json(
+                                    &out_tx,
+                                    &ServerMessage::Ready {
+                                        device: "google",
+                                        filename: g_model.id,
+                                    },
+                                );
                             } else {
                                 segmenter = SpeechSegmenter::new(build_segmenter_config(&pipeline_cfg, true));
 
@@ -1502,13 +1801,13 @@ async fn handle_client(
                                     let mut last_context = String::new();
                                     let mut translate_ctx: VecDeque<String> =
                                         VecDeque::with_capacity(3);
-                                    let chunk_cascade = hy_mt3_server.is_some()
-                                        && worker_model.kind == "transcribe";
-                                    let chunk_target_lang = if worker_model.kind == "transcribe" {
-                                        "same".to_string()
-                                    } else {
-                                        target_lang.clone()
-                                    };
+                                    let chunk_cascade = hy_mt3_server.is_some();
+                                    let chunk_target_lang =
+                                        if chunk_cascade || worker_model.kind == "transcribe" {
+                                            "same".to_string()
+                                        } else {
+                                            target_lang.clone()
+                                        };
 
                                     loop {
                                         let next = {
@@ -1593,7 +1892,13 @@ async fn handle_client(
                                             start_sample,
                                             end_sample,
                                         );
-                                        let (res, speakers) = tokio::join!(asr_fut, diar_fut);
+                                        let request = log_network_request(
+                                            &worker_state,
+                                            "Gemini · HTTP transcription",
+                                            NetworkErrorDetail::Summary,
+                                            asr_fut,
+                                        );
+                                        let (res, speakers) = tokio::join!(request, diar_fut);
 
                                         if let Ok(mut guard) = worker_slot.lock() {
                                             guard.running = false;
@@ -1605,7 +1910,7 @@ async fn handle_client(
                                                     let ctx_slice: Vec<String> =
                                                         translate_ctx.iter().cloned().collect();
                                                     match server
-                                                        .translate(&src_text, &hy_mt3_target, &ctx_slice)
+                                                        .translate(&src_text, None, &hy_mt3_target, &ctx_slice)
                                                         .await
                                                     {
                                                         Ok(translated) => {
@@ -1708,270 +2013,296 @@ async fn handle_client(
                             Some(language)
                         };
 
-                        let vad_ctx = if pipeline_cfg.enable_vad_endpointing
-                            && pipeline_cfg.vad_model == VadModel::SileroV5
-                        {
-                            let tx_vad = out_tx.clone();
-                            engine
-                                .get_or_load_vad(move |progress, label, bytes_per_sec| {
-                                    send_json(
-                                        &tx_vad,
-                                        &ServerMessage::Progress {
-                                            progress,
-                                            label,
-                                            bytes_per_sec,
-                                        },
-                                    );
-                                })
-                                .await
-                        } else {
-                            None
+                        let start = async {
+                            let vad_ctx = if pipeline_cfg.enable_vad_endpointing
+                                && pipeline_cfg.vad_model == VadModel::SileroV5
+                            {
+                                let tx_vad = out_tx.clone();
+                                engine
+                                    .get_or_load_vad(move |progress, label, bytes_per_sec| {
+                                        send_json(
+                                            &tx_vad,
+                                            &ServerMessage::Progress {
+                                                progress,
+                                                label,
+                                                bytes_per_sec,
+                                            },
+                                        );
+                                    })
+                                    .await
+                            } else {
+                                None
+                            };
+
+                            maybe_start_diarizer(
+                                &engine,
+                                pipeline_cfg.diarization_model,
+                                &speaker_timeline,
+                                0,
+                                &mut diar_tx,
+                                &mut diar_task,
+                                &ui_state,
+                                &out_tx,
+                            )
+                            .await;
+
+                            let tx_model = out_tx.clone();
+                            let state_progress = ui_state.clone();
+                            ui_state.set_status("Loading", Some(filename.clone()), "Loading model...");
+                            let (loaded_filename, model) = engine
+                                .get_or_load_asr_model(
+                                    &filename,
+                                    repo.as_deref(),
+                                    url.as_deref(),
+                                    move |progress, label, bytes_per_sec| {
+                                        state_progress.set_activity(label.clone());
+                                        send_json(
+                                            &tx_model,
+                                            &ServerMessage::Progress {
+                                                progress,
+                                                label,
+                                                bytes_per_sec,
+                                            },
+                                        );
+                                    },
+                                )
+                                .await?;
+
+                            let model_supports_s2tt = detect_local_model_direct_s2tt(
+                                &models::cache_dir().join(&loaded_filename),
+                                &loaded_filename,
+                            )
+                            .await
+                            .unwrap_or(true);
+                            let use_hy_mt3 = translator_engine.as_deref() == Some("hy-mt3");
+
+                            let hy_mt3_server = if use_hy_mt3 {
+                                Some(
+                                    prepare_hy_mt3(&engine, &loaded_filename, &ui_state, &out_tx)
+                                        .await?,
+                                )
+                            } else {
+                                None
+                            };
+
+                            Ok::<_, String>((
+                                vad_ctx,
+                                loaded_filename,
+                                model,
+                                model_supports_s2tt,
+                                hy_mt3_server,
+                            ))
                         };
+
+                        let (vad_ctx, loaded_filename, model, model_supports_s2tt, hy_mt3_server) =
+                            match run_cancellable(start, &mut shutdown_rx, &mut ws_source, |msg| {
+                                matches!(msg, ClientMessage::Stop)
+                            })
+                            .await
+                            {
+                                CancellableOutcome::Done(Ok(ready)) => ready,
+                                CancellableOutcome::Done(Err(error)) => {
+                                    stop_diarizer_worker(&mut diar_tx, &mut diar_task);
+                                    report_session_error(&ui_state, &out_tx, error);
+                                    continue;
+                                }
+                                CancellableOutcome::Cancelled => {
+                                    stop_diarizer_worker(&mut diar_tx, &mut diar_task);
+                                    ui_state.set_status(
+                                        "Idle",
+                                        None,
+                                        "Waiting for browser extension...",
+                                    );
+                                    continue;
+                                }
+                                CancellableOutcome::Disconnected => {
+                                    stop_diarizer_worker(&mut diar_tx, &mut diar_task);
+                                    ui_state.set_status(
+                                        "Idle",
+                                        None,
+                                        "Waiting for browser extension...",
+                                    );
+                                    break 'client;
+                                }
+                            };
+
                         vad_stage.configure(
                             pipeline_cfg.enable_vad_endpointing,
                             pipeline_cfg.vad_model,
                             vad_ctx,
                         );
 
-                        maybe_start_diarizer(
-                            &engine,
-                            pipeline_cfg.diarization_model,
-                            &speaker_timeline,
-                            0,
-                            &mut diar_tx,
-                            &mut diar_task,
-                            &ui_state,
-                            &out_tx,
-                        )
-                        .await;
-
-                        let tx_model = out_tx.clone();
-                        let state_progress = ui_state.clone();
-                        ui_state.set_status("Loading", Some(filename.clone()), "Loading model...");
-                        match engine
-                            .get_or_load_model(
-                                &filename,
-                                repo.as_deref(),
-                                url.as_deref(),
-                                move |progress, label, bytes_per_sec| {
-                                    state_progress.set_activity(label.clone());
-                                    send_json(
-                                        &tx_model,
-                                        &ServerMessage::Progress {
-                                            progress,
-                                            label,
-                                            bytes_per_sec,
-                                        },
-                                    );
-                                },
-                            )
-                            .await
-                        {
-                            Ok((loaded_filename, model)) => {
-                                let model_supports_s2tt = detect_local_model_direct_s2tt(
-                                    &models::cache_dir().join(&loaded_filename),
-                                    &loaded_filename,
-                                )
-                                .await
-                                .unwrap_or(true);
-                                let use_hy_mt3 = !model_supports_s2tt
-                                    && translator_engine.as_deref() == Some("hy-mt3");
-
-                                let (translate_queue, translate_notify, translator_task) =
-                                    if use_hy_mt3 {
-                                        match prepare_hy_mt3(
-                                            &engine, &loaded_filename, &ui_state, &out_tx,
-                                        ).await {
-                                            Ok(server) => {
-                                                let (tq, tn, handle) = spawn_hy_mt3_worker(
-                                                    server,
-                                                    hy_mt3_target.clone(),
-                                                    hy_mt3_target == "ja",
-                                                    ui_state.clone(),
-                                                    out_tx.clone(),
-                                                );
-                                                (Some(tq), Some(tn), Some(handle))
-                                            }
-                                            Err(error) => {
-                                                report_session_error(&ui_state, &out_tx, error);
-                                                continue;
-                                            }
-                                        }
-                                    } else {
-                                        (None, None, None)
-                                    };
-
-                                active_session = Some(ActiveSession::LocalWhisper {
-                                    translator_task,
-                                });
-                                ui_state.set_status(
-                                    "Listening",
-                                    Some(loaded_filename.clone()),
-                                    "Waiting for speech...",
+                        let (translate_queue, translate_notify, translator_task) =
+                            if let Some(server) = hy_mt3_server {
+                                let (tq, tn, handle) = spawn_hy_mt3_worker(
+                                    server,
+                                    hy_mt3_target.clone(),
+                                    hy_mt3_target == "ja",
+                                    ui_state.clone(),
+                                    out_tx.clone(),
                                 );
-                                let worker_translate = translate
-                                    && !force_ja
-                                    && model_supports_s2tt
-                                    && active_language.as_deref() != Some("en");
+                                (Some(tq), Some(tn), Some(handle))
+                            } else {
+                                (None, None, None)
+                            };
 
-                                let worker_slot = Arc::clone(&infer_slot);
-                                let worker_notify = Arc::clone(&infer_notify);
-                                let worker_tx = out_tx.clone();
-                                let worker_state = ui_state.clone();
-                                let worker_lang = active_language;
-                                let worker_timeline = Arc::clone(&speaker_timeline);
+                        active_session = Some(ActiveSession::LocalWhisper {
+                            translator_task,
+                        });
+                        ui_state.set_status(
+                            "Listening",
+                            Some(loaded_filename.clone()),
+                            "Waiting for speech...",
+                        );
+                        let worker_translate = translate
+                            && translate_queue.is_none()
+                            && !force_ja
+                            && model_supports_s2tt
+                            && active_language.as_deref() != Some("en");
 
-                                infer_handle = Some(tokio::spawn(async move {
-                                    loop {
-                                        let next = {
-                                            let mut guard = worker_slot.lock().ok();
-                                            match guard.as_mut() {
-                                                Some(g) => {
-                                                    if let Some(chunk) = g.pending.take() {
-                                                        g.running = true;
-                                                        Some(chunk)
-                                                    } else {
-                                                        g.running = false;
-                                                        None
-                                                    }
-                                                }
-                                                None => None,
+                        let worker_slot = Arc::clone(&infer_slot);
+                        let worker_notify = Arc::clone(&infer_notify);
+                        let worker_tx = out_tx.clone();
+                        let worker_state = ui_state.clone();
+                        let worker_lang = active_language;
+                        let worker_timeline = Arc::clone(&speaker_timeline);
+
+                        infer_handle = Some(tokio::spawn(async move {
+                            loop {
+                                let next = {
+                                    let mut guard = worker_slot.lock().ok();
+                                    match guard.as_mut() {
+                                        Some(g) => {
+                                            if let Some(chunk) = g.pending.take() {
+                                                g.running = true;
+                                                Some(chunk)
+                                            } else {
+                                                g.running = false;
+                                                None
                                             }
-                                        };
-
-                                        let Some(pending) = next else {
-                                            worker_notify.notified().await;
-                                            continue;
-                                        };
-
-                                        let sample_len = pending.chunk.samples.len();
-                                        let sec = sample_len as f32 / 16000.0;
-                                        let act = if worker_translate {
-                                            format!("Translating ({sec:.1}s)...")
-                                        } else {
-                                            format!("Transcribing ({sec:.1}s)...")
-                                        };
-                                        worker_state.set_activity(&act);
-                                        send_json(
-                                            &worker_tx,
-                                            &ServerMessage::Activity { activity: act },
-                                        );
-
-                                        let samples = pending.chunk.samples;
-                                        let model_clone = Arc::clone(&model);
-                                        let lang_clone = worker_lang.clone();
-                                        let skip_local_furigana =
-                                            worker_translate || translate_queue.is_some();
-                                        let asr_fut = tokio::task::spawn_blocking(move || {
-                                            transcribe(
-                                                &model_clone,
-                                                &samples,
-                                                lang_clone.as_deref(),
-                                                worker_translate,
-                                            )
-                                            .map(|(text, raw_text, ms)| {
-                                                let tokens = if text.is_empty() || skip_local_furigana {
-                                                    Vec::new()
-                                                } else {
-                                                    annotate_furigana(&text)
-                                                };
-                                                (text, tokens, raw_text, ms)
-                                            })
-                                        });
-                                        let diar_fut = resolve_chunk_speakers(
-                                            Arc::clone(&worker_timeline),
-                                            pending.chunk.start_sample,
-                                            pending.chunk.end_sample,
-                                        );
-                                        let (asr_res, speakers) = tokio::join!(asr_fut, diar_fut);
-
-                                        if let Ok(mut guard) = worker_slot.lock() {
-                                            guard.running = false;
                                         }
+                                        None => None,
+                                    }
+                                };
 
-                                        match asr_res {
-                                            Ok(Ok((text, tokens, raw_text, ms))) => {
-                                                if let (Some(tq), Some(tn)) = (
-                                                    translate_queue.as_deref(),
-                                                    translate_notify.as_deref(),
-                                                ) {
-                                                    if !text.is_empty() {
-                                                        if let Ok(mut q) = tq.lock() {
-                                                            let job = TranslateJob {
-                                                                text,
-                                                                speakers,
-                                                                is_final: pending.is_final,
-                                                            };
-                                                            if pending.is_final {
-                                                                q.finals.push_back(job);
-                                                                q.pending_interim = None;
-                                                            } else {
-                                                                q.pending_interim = Some(job);
-                                                            }
-                                                        }
-                                                        tn.notify_one();
+                                let Some(pending) = next else {
+                                    worker_notify.notified().await;
+                                    continue;
+                                };
+
+                                let sample_len = pending.chunk.samples.len();
+                                let sec = sample_len as f32 / 16000.0;
+                                let act = if worker_translate {
+                                    format!("Translating ({sec:.1}s)...")
+                                } else {
+                                    format!("Transcribing ({sec:.1}s)...")
+                                };
+                                worker_state.set_activity(&act);
+                                send_json(
+                                    &worker_tx,
+                                    &ServerMessage::Activity { activity: act },
+                                );
+
+                                let samples = pending.chunk.samples;
+                                let model_clone = model.clone();
+                                let lang_clone = worker_lang.clone();
+                                let skip_local_furigana =
+                                    worker_translate || translate_queue.is_some();
+                                let asr_fut = async move {
+                                    let res = model_clone
+                                        .transcribe(samples, lang_clone, worker_translate)
+                                        .await?;
+                                    let tokens = if res.text.is_empty() || skip_local_furigana {
+                                        Vec::new()
+                                    } else {
+                                        annotate_furigana(&res.text)
+                                    };
+                                    Ok::<_, String>((res, tokens))
+                                };
+                                let diar_fut = resolve_chunk_speakers(
+                                    Arc::clone(&worker_timeline),
+                                    pending.chunk.start_sample,
+                                    pending.chunk.end_sample,
+                                );
+                                let (asr_res, speakers) = tokio::join!(asr_fut, diar_fut);
+
+                                if let Ok(mut guard) = worker_slot.lock() {
+                                    guard.running = false;
+                                }
+
+                                match asr_res {
+                                    Ok((res, tokens)) => {
+                                        let text = res.text;
+                                        let raw_text = res.raw_text;
+                                        let ms = res.ms;
+                                        if let (Some(tq), Some(tn)) = (
+                                            translate_queue.as_deref(),
+                                            translate_notify.as_deref(),
+                                        ) {
+                                            if !text.is_empty() {
+                                                if let Ok(mut q) = tq.lock() {
+                                                    let job = TranslateJob {
+                                                        text,
+                                                        source_lang: res.detected_language,
+                                                        speakers,
+                                                        is_final: pending.is_final,
+                                                    };
+                                                    if pending.is_final {
+                                                        q.finals.push_back(job);
+                                                        q.pending_interim = None;
+                                                    } else {
+                                                        q.pending_interim = Some(job);
                                                     }
-                                                } else {
-                                                    if !text.is_empty() {
-                                                        worker_state.push_transcript(
-                                                            text.clone(),
-                                                            tokens.clone(),
-                                                            speakers.clone(),
-                                                            pending.is_final,
-                                                            ms,
-                                                        );
-                                                        send_json(
-                                                            &worker_tx,
-                                                            &ServerMessage::Transcript {
-                                                                text,
-                                                                tokens,
-                                                                speakers,
-                                                                raw_text,
-                                                                is_final: pending.is_final,
-                                                                ms,
-                                                            },
-                                                        );
-                                                    }
-                                                    let done_act = format!("Last chunk: {ms}ms");
-                                                    worker_state.set_activity(&done_act);
-                                                    send_json(
-                                                        &worker_tx,
-                                                        &ServerMessage::Activity { activity: done_act },
-                                                    );
                                                 }
+                                                tn.notify_one();
                                             }
-                                            Ok(Err(err)) => {
-                                                worker_state.set_status("Error", None, &err);
+                                        } else {
+                                            if !text.is_empty() {
+                                                worker_state.push_transcript(
+                                                    text.clone(),
+                                                    tokens.clone(),
+                                                    speakers.clone(),
+                                                    pending.is_final,
+                                                    ms,
+                                                );
                                                 send_json(
                                                     &worker_tx,
-                                                    &ServerMessage::Error { error: err },
+                                                    &ServerMessage::Transcript {
+                                                        text,
+                                                        tokens,
+                                                        speakers,
+                                                        raw_text,
+                                                        is_final: pending.is_final,
+                                                        ms,
+                                                    },
                                                 );
                                             }
-                                            Err(err) => {
-                                                let msg = format!("Inference task failed: {err}");
-                                                worker_state.set_status("Error", None, &msg);
-                                                send_json(
-                                                    &worker_tx,
-                                                    &ServerMessage::Error { error: msg },
-                                                );
-                                            }
+                                            let done_act = format!("Last chunk: {ms}ms");
+                                            worker_state.set_activity(&done_act);
+                                            send_json(
+                                                &worker_tx,
+                                                &ServerMessage::Activity { activity: done_act },
+                                            );
                                         }
                                     }
-                                }));
+                                    Err(err) => {
+                                        worker_state.set_status("Error", None, &err);
+                                        send_json(
+                                            &worker_tx,
+                                            &ServerMessage::Error { error: err },
+                                        );
+                                    }
+                                }
+                            }
+                        }));
 
-                                send_json(
-                                    &out_tx,
-                                    &ServerMessage::Ready {
-                                        device: GPU_BACKEND,
-                                        filename: loaded_filename,
-                                    },
-                                );
-                            }
-                            Err(error) => {
-                                ui_state.set_status("Error", None, &error);
-                                send_json(&out_tx, &ServerMessage::Error { error });
-                            }
-                        }
+                        send_json(
+                            &out_tx,
+                            &ServerMessage::Ready {
+                                device: GPU_BACKEND,
+                                filename: loaded_filename,
+                            },
+                        );
                     }
                     Ok(ClientMessage::SetDiarization { enabled, model }) => {
                         stop_diarizer_worker(&mut diar_tx, &mut diar_task);
@@ -2023,6 +2354,7 @@ async fn handle_client(
                         ui_state.set_status("Idle", None, "Waiting for browser extension...");
                     }
                     Err(err) => {
+                        ui_state.log_network("Browser WebSocket", "Invalid request", None, true);
                         send_json(
                             &out_tx,
                             &ServerMessage::Error {
@@ -2362,6 +2694,47 @@ mod tests {
 
         let google_resp = serde_json::to_value(&ServerMessage::GoogleModels { models: Vec::new() }).unwrap();
         assert_eq!(google_resp["type"], "googleModels");
+
+        let install_runner: ClientMessage =
+            serde_json::from_str(r#"{"type":"installRunner","runner":"llama-cpp","backend":"cuda"}"#)
+                .unwrap();
+        assert!(matches!(
+            install_runner,
+            ClientMessage::InstallRunner { runner, backend: Some(backend) }
+                if runner == "llama-cpp" && backend == "cuda"
+        ));
+
+        let delete_runner_msg: ClientMessage =
+            serde_json::from_str(r#"{"type":"deleteRunner","runner":"llama-cpp"}"#).unwrap();
+        assert!(matches!(
+            delete_runner_msg,
+            ClientMessage::DeleteRunner { runner } if runner == "llama-cpp"
+        ));
+
+        let models_resp = serde_json::to_value(&ServerMessage::Models {
+            cache_dir: "/tmp/cache".to_string(),
+            files: Vec::new(),
+            loaded: Vec::new(),
+            hy_mt3_bytes: None,
+            hy_mt3_ready: false,
+            runners: vec![RunnerStatus {
+                id: "llama-cpp".to_string(),
+                label: "llama.cpp (llama-server)".to_string(),
+                roles: vec!["asr".to_string(), "translator".to_string()],
+                bundled: false,
+                installed: true,
+                managed: true,
+                active_backend: Some("vulkan".to_string()),
+                version: Some("b5000".to_string()),
+                bytes: Some(1024),
+                supported_backends: vec!["auto".to_string(), "vulkan".to_string()],
+            }],
+        })
+        .unwrap();
+        assert_eq!(models_resp["type"], "models");
+        assert_eq!(models_resp["runners"][0]["id"], "llama-cpp");
+        assert_eq!(models_resp["runners"][0]["activeBackend"], "vulkan");
+        assert_eq!(models_resp["runners"][0]["supportedBackends"][1], "vulkan");
     }
 
     #[test]
@@ -2383,6 +2756,87 @@ mod tests {
             serde_json::to_value(ServerMessage::ElevenLabsModels { models: Vec::new() }).unwrap();
         assert_eq!(response["type"], "elevenLabsModels");
         assert_eq!(response["models"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn cloud_connection_test_validates_keys_before_starting_a_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = SharedState::new(addr.to_string());
+        let server_state = state.clone();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(0);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_client(
+                stream,
+                Arc::new(AsrEngine::new()),
+                server_state,
+                shutdown_rx,
+            )
+            .await;
+        });
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        client
+            .send(Message::Text(
+                r#"{"type":"testCloudConnection","provider":"elevenlabs","apiKey":"dummy\ncredential","elevenLabsModelId":"scribe_v3_live"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(response.to_text().unwrap()).unwrap();
+        assert_eq!(payload["type"], "error");
+        let log = state.network_log();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].operation, "ElevenLabs · Test realtime WebSocket");
+        assert_eq!(log[0].outcome, "Started");
+        assert!(log[1].is_error);
+        assert!(log[1].duration.is_some());
+        assert_eq!(log[1].outcome, "Invalid characters in the ElevenLabs API key.");
+        assert_eq!(payload["error"], log[1].outcome);
+        assert_eq!(
+            serde_json::to_value(ServerMessage::CloudConnectionOk).unwrap()["type"],
+            "cloudConnectionOk"
+        );
+        client.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_log_summarizes_untrusted_errors_and_records_cancellation() {
+        let state = SharedState::new(String::new());
+        let result = log_network_request(
+            &state,
+            "Gemini",
+            NetworkErrorDetail::Summary,
+            async { Err::<(), _>("provider response with private data".into()) },
+        )
+        .await;
+        assert!(result.is_err());
+
+        let mut request = Box::pin(log_network_request(
+            &state,
+            "Download",
+            NetworkErrorDetail::Summary,
+            std::future::pending::<Result<(), String>>(),
+        ));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        drop(request);
+
+        let log = state.network_log();
+        assert_eq!(log[1].outcome, "Failed");
+        assert!(log[1].is_error);
+        assert_eq!(log[3].outcome, "Cancelled");
+        assert!(log[3].duration.is_some());
     }
 
     #[tokio::test]

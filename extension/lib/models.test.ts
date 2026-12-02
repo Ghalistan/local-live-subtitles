@@ -3,8 +3,11 @@ import {
   BUILTIN_MODELS,
   DEFAULT_MODEL_ID,
   DEFAULT_QUANT_ID,
+  buildAsrModelGroups,
   buildFilenameLabelMap,
   buildVisibleModels,
+  conflictsWithBuiltinModel,
+  filterAsrModelGroups,
   findModelEntry,
   formatBytes,
   formatSpeedMBps,
@@ -181,6 +184,46 @@ describe('model catalog and quantization variants', () => {
     expect(labels.get('my-kotoba-custom.bin')).toBe('Custom Kotoba');
   });
 
+  test('restores a grouped custom model, its selected file, and per-file capabilities', () => {
+    const variants = [
+      { id: 'ggml-small.en.bin', filename: 'ggml-small.en.bin', label: 'FP16', sizeLabel: '200 MB' },
+      { id: 'ggml-kotoba-q5_0.bin', filename: 'ggml-kotoba-q5_0.bin', label: 'Q5_0', sizeLabel: '50 MB' },
+      { id: 'ggml-small-q8_0.bin', filename: 'ggml-small-q8_0.bin', label: 'Q8_0', sizeLabel: '90 MB' },
+    ];
+    const custom = {
+      id: 'custom:owner/whisper-ggml',
+      label: 'Whisper GGML',
+      description: 'Custom GGML models.',
+      repo: 'owner/whisper-ggml',
+      filename: variants[0]!.filename,
+      variants,
+    };
+    const restored = sanitizeCustomModels(JSON.parse(JSON.stringify([custom])));
+    expect(restored).toEqual([custom]);
+    const model = findModelEntry(custom.id, restored);
+    expect(model.defaultVariantId).toBe(variants[0]!.id);
+    expect(resolveModelSource(model, variants[1]!.id)).toEqual({
+      filename: variants[1]!.filename,
+      repo: custom.repo,
+      japaneseOnly: true,
+      supportsDirectS2tt: false,
+    });
+    expect(resolveModelSource(model, variants[2]!.id)?.supportsDirectS2tt).toBe(true);
+    expect(migrateLegacyModelSelection(custom.id, variants[2]!.id, '', '', restored).quantId)
+      .toBe(variants[2]!.id);
+    expect(migrateLegacyModelSelection('custom', undefined, '', variants[1]!.filename, restored).quantId)
+      .toBe(variants[1]!.id);
+    expect(buildFilenameLabelMap(restored).get(variants[2]!.filename)).toBe('Whisper GGML (Q8_0)');
+
+    const legacy = { id: 'custom:existing', filename: variants[1]!.filename };
+    expect(sanitizeCustomModels([legacy, custom]).map((entry) => entry.id)).toEqual([legacy.id]);
+    expect(sanitizeCustomModels([custom, legacy])).toEqual([custom]);
+    expect(sanitizeCustomModels([{ ...custom, variants: [] }])).toEqual([]);
+    expect(conflictsWithBuiltinModel('ggml-large-v3-q8_0.bin', custom.repo)).toBe(true);
+    expect(conflictsWithBuiltinModel('ggml-large-v3-q8_0.bin', large.repo!)).toBe(false);
+    expect(conflictsWithBuiltinModel('ggml-large-v3-turbo-q8_0.bin', custom.repo)).toBe(false);
+  });
+
   test('validates direct s2tt heuristics, target language, and byte formatting', () => {
     expect(inferCustomDirectS2tt('ggml-large-v3-q5_0.bin')).toBe(true);
     expect(inferCustomDirectS2tt('ggml-large-v3-turbo-q8_0.bin')).toBe(false);
@@ -200,5 +243,61 @@ describe('model catalog and quantization variants', () => {
     expect(formatSpeedMBps(512 * 1024)).toBe('0.5 MB/s');
     expect(formatSpeedMBps(12.5 * 1024 * 1024)).toBe('12.5 MB/s');
     expect(formatSpeedMBps(120 * 1024 * 1024)).toBe('120 MB/s');
+  });
+
+  test('builds provider-grouped ASR options with Local first, A-Z sorting, and search filtering', () => {
+    const groups = buildAsrModelGroups({
+      localModels: [hydratedLarge, kotoba],
+      downloadedFilenames: new Set(['ggml-large-v3-q5_0.bin']),
+      googleModels: [
+        {
+          id: 'gemini-2.5-flash',
+          name: 'models/gemini-2.5-flash',
+          displayName: 'Gemini 2.5 Flash',
+          description: 'Fast multimodal',
+          supportedGenerationMethods: ['generateContent'],
+          transport: 'generate',
+          kind: 'multimodal',
+        },
+        {
+          id: 'gemini-2.0-flash-live',
+          name: 'models/gemini-2.0-flash-live',
+          displayName: 'Alpha Live Audio',
+          description: 'Realtime audio',
+          supportedGenerationMethods: ['bidiGenerateContent'],
+          transport: 'live',
+          kind: 'transcribe-live',
+        },
+      ],
+      hasGeminiApiKey: true,
+      elevenLabsModels: [
+        { id: 'scribe_v2_realtime', displayName: 'Scribe v2' },
+        { id: 'scribe_v1', displayName: 'Archive Scribe' },
+      ],
+      hasElevenLabsApiKey: true,
+      hasSonioxApiKey: false,
+    });
+
+    expect(groups.map((g) => g.label)).toEqual(['Local', 'ElevenLabs', 'Google Gemini', 'Soniox']);
+    expect(groups[0]?.options.map((o) => o.label)).toEqual([
+      'Kotoba Whisper v2.2',
+      'Whisper Large v3',
+    ]);
+    expect(groups[0]?.options[1]?.badge).toBe('Downloaded');
+    expect(groups[1]?.options.map((o) => o.label)).toEqual(['Archive Scribe', 'Scribe v2']);
+    expect(groups[2]?.options.map((o) => o.label)).toEqual(['Alpha Live Audio', 'Gemini 2.5 Flash']);
+    expect(groups[3]?.options[0]?.badge).toBe('API key');
+
+    expect(filterAsrModelGroups(groups, '').length).toBe(4);
+    expect(filterAsrModelGroups(groups, 'kotoba')).toMatchObject([
+      { label: 'Local', options: [{ label: 'Kotoba Whisper v2.2' }] },
+    ]);
+    expect(filterAsrModelGroups(groups, 'gemini-2.5-flash')).toMatchObject([
+      { label: 'Google Gemini', options: [{ modelId: 'gemini-2.5-flash' }] },
+    ]);
+    expect(filterAsrModelGroups(groups, 'soniox')).toMatchObject([
+      { label: 'Soniox', options: [{ provider: 'soniox' }] },
+    ]);
+    expect(filterAsrModelGroups(groups, 'nonexistent-model')).toEqual([]);
   });
 });

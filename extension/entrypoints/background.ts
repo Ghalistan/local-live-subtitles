@@ -15,10 +15,11 @@ import {
   DEFAULT_SUBTITLE_STYLE,
   DEFAULT_TRANSLATOR_ENGINE,
   DEFAULT_VAD_MODEL,
-  LINE_EXPIRE_MS,
   parsePortFromServerUrl,
   portToServerUrl,
+  pruneExpiredSubtitleLines,
   pushSubtitleLine,
+  resolveEffectiveTranslatorEngine,
   sanitizeDiarizationModel,
   sanitizeEndpointMechanism,
   sanitizeProvider,
@@ -46,6 +47,7 @@ import {
   sanitizeCustomModels,
   sanitizeHiddenModelIds,
   sanitizeTargetLanguage,
+  type TargetLanguage,
 } from '../lib/models';
 
 export default defineBackground(() => {
@@ -174,6 +176,16 @@ export default defineBackground(() => {
       );
       state.language = String(saved.language || DEFAULT_LANGUAGE);
       state.targetLanguage = sanitizeTargetLanguage(saved.targetLanguage);
+      if (state.translatorEngine === 'disabled') {
+        if (state.provider === 'local' && state.targetLanguage === 'en') {
+          state.translatorEngine = 'asr';
+        } else if (state.provider === 'google' && state.googleTargetLanguage !== 'same') {
+          state.translatorEngine = 'asr';
+          state.translatorTargetLanguage = sanitizeTranslatorTargetLanguage(
+            state.googleTargetLanguage,
+          );
+        }
+      }
       state.showFurigana = saved.showFurigana !== false;
       state.enableDiarization = state.diarizationModel !== 'disabled';
       state.subtitleStyle = sanitizeSubtitleStyle(
@@ -186,6 +198,7 @@ export default defineBackground(() => {
     .catch(() => {});
   let credentialWrites = settingsReady;
   let elevenLabsWrites = settingsReady;
+  let catalogWrites = settingsReady;
 
   function broadcastState(): void {
     chrome.runtime.sendMessage({ type: 'STATE_CHANGED', state }).catch(() => {});
@@ -311,23 +324,25 @@ export default defineBackground(() => {
         msg.endpointMechanism ?? state.endpointMechanism,
       );
       const supportsDirect = googleModel ? googleModelSupportsDirectS2tt(googleModel.kind) : false;
-      const googleTargetLanguage = supportsDirect
-        ? sanitizeGoogleTargetLanguage(msg.googleTargetLanguage ?? state.googleTargetLanguage)
-        : 'same';
+      const translateOnly = googleModel?.kind === 'translate-live';
       const chosenTranslatorEngine = sanitizeTranslatorEngine(
         msg.translatorEngine ?? state.translatorEngine,
       );
-      const effectiveTranslatorEngine = supportsDirect ? 'disabled' : chosenTranslatorEngine;
+      const effectiveTranslatorEngine = resolveEffectiveTranslatorEngine(chosenTranslatorEngine, {
+        supportsDirectS2tt: supportsDirect,
+        translateOnly,
+      });
       const translatorTargetLanguage = sanitizeTranslatorTargetLanguage(
         msg.translatorTargetLanguage ?? state.translatorTargetLanguage,
       );
+      const googleTargetLanguage =
+        effectiveTranslatorEngine === 'asr' ? translatorTargetLanguage : 'same';
 
       state.language = msg.language;
-      if (supportsDirect) {
-        state.googleTargetLanguage = googleTargetLanguage;
-      } else {
+      if (!translateOnly) {
         state.translatorEngine = chosenTranslatorEngine;
       }
+      state.googleTargetLanguage = googleTargetLanguage;
       state.translatorTargetLanguage = translatorTargetLanguage;
       if (googleModel) state.googleModelId = googleModel.id;
       state.enableVadEndpointing = enableVadEndpointing;
@@ -423,7 +438,6 @@ export default defineBackground(() => {
     const endpointMechanism = sanitizeEndpointMechanism(
       msg.endpointMechanism ?? state.endpointMechanism,
     );
-    const targetLanguage = sanitizeTargetLanguage(msg.targetLanguage ?? state.targetLanguage);
     let source = msg.source;
     if (!source) {
       const model = findModelEntry(msg.modelId, state.customModels);
@@ -441,20 +455,19 @@ export default defineBackground(() => {
     const chosenTranslatorEngine = sanitizeTranslatorEngine(
       msg.translatorEngine ?? state.translatorEngine,
     );
-    const effectiveTranslatorEngine = source.supportsDirectS2tt
-      ? 'disabled'
-      : chosenTranslatorEngine;
+    const effectiveTranslatorEngine = resolveEffectiveTranslatorEngine(chosenTranslatorEngine, {
+      supportsDirectS2tt: Boolean(source.supportsDirectS2tt),
+    });
     const translatorTargetLanguage = sanitizeTranslatorTargetLanguage(
       msg.translatorTargetLanguage ?? state.translatorTargetLanguage,
     );
+    const targetLanguage: TargetLanguage = effectiveTranslatorEngine === 'asr' ? 'en' : 'same';
 
     state.modelId = msg.modelId;
     state.quantId = msg.quantId;
     state.language = msg.language;
     state.targetLanguage = targetLanguage;
-    if (!source.supportsDirectS2tt) {
-      state.translatorEngine = chosenTranslatorEngine;
-    }
+    state.translatorEngine = chosenTranslatorEngine;
     state.translatorTargetLanguage = translatorTargetLanguage;
     state.enableVadEndpointing = enableVadEndpointing;
     state.vadModel = vadModel;
@@ -500,8 +513,8 @@ export default defineBackground(() => {
       await ensureOffscreen();
       const streamId = await getTabStreamId(msg.tabId);
       const translate =
+        effectiveTranslatorEngine === 'asr' &&
         Boolean(source.supportsDirectS2tt) &&
-        targetLanguage === 'en' &&
         msg.language !== 'en';
 
       await chrome.runtime.sendMessage({
@@ -628,39 +641,6 @@ export default defineBackground(() => {
     }
   }
 
-  function startModelDownload(
-    msg: Extract<PopupToBackgroundMessage, { type: 'DOWNLOAD_MODEL' }>,
-  ): void {
-    const filename = msg.source.filename?.trim();
-    if (!filename) {
-      state.error = 'Select a model before downloading.';
-      broadcastState();
-      return;
-    }
-    startServerDownload(
-      filename,
-      filename,
-      {
-        type: 'downloadModel',
-        filename,
-        repo: msg.source.repo,
-        url: msg.source.url,
-      },
-      msg.serverUrl,
-    );
-  }
-
-  function startTranslatorDownload(
-    msg: Extract<PopupToBackgroundMessage, { type: 'DOWNLOAD_TRANSLATOR' }>,
-  ): void {
-    startServerDownload(
-      'hy-mt3-1.8b.gguf',
-      'Hy-MT3-1.8B',
-      { type: 'downloadTranslator' },
-      msg.serverUrl,
-    );
-  }
-
   chrome.runtime.onMessage.addListener(
     (
       message: PopupToBackgroundMessage | OffscreenToBackgroundMessage,
@@ -698,14 +678,17 @@ export default defineBackground(() => {
         return true;
       }
 
-      if (message.type === 'DOWNLOAD_MODEL') {
-        startModelDownload(message);
-        sendResponse({ ...state });
-        return false;
-      }
-
-      if (message.type === 'DOWNLOAD_TRANSLATOR') {
-        startTranslatorDownload(message);
+      if (message.type === 'INSTALL_RUNNER') {
+        startServerDownload(
+          `runner:${message.runner}`,
+          message.runner,
+          {
+            type: 'installRunner',
+            runner: message.runner,
+            backend: message.backend,
+          },
+          message.serverUrl,
+        );
         sendResponse({ ...state });
         return false;
       }
@@ -843,8 +826,16 @@ export default defineBackground(() => {
 
       if (message.type === 'SET_TRANSLATOR_ENGINE') {
         state.translatorEngine = sanitizeTranslatorEngine(message.translatorEngine);
+        if (state.translatorEngine === 'disabled') {
+          state.targetLanguage = 'same';
+          state.googleTargetLanguage = 'same';
+        }
         void chrome.storage.local
-          .set({ translatorEngine: state.translatorEngine })
+          .set({
+            translatorEngine: state.translatorEngine,
+            targetLanguage: state.targetLanguage,
+            googleTargetLanguage: state.googleTargetLanguage,
+          })
           .catch(() => {});
         broadcastState();
         return false;
@@ -859,18 +850,12 @@ export default defineBackground(() => {
         return false;
       }
 
-      if (message.type === 'SET_VAD_ENDPOINTING') {
-        state.enableVadEndpointing = Boolean(message.enabled);
+      if (message.type === 'SET_SPEECH_DETECTION') {
+        state.enableVadEndpointing = message.model !== 'disabled';
+        if (message.model !== 'disabled') state.vadModel = sanitizeVadModel(message.model);
         void chrome.storage.local
-          .set({ enableVadEndpointing: state.enableVadEndpointing })
+          .set({ enableVadEndpointing: state.enableVadEndpointing, vadModel: state.vadModel })
           .catch(() => {});
-        broadcastState();
-        return false;
-      }
-
-      if (message.type === 'SET_VAD_MODEL') {
-        state.vadModel = sanitizeVadModel(message.vadModel);
-        void chrome.storage.local.set({ vadModel: state.vadModel }).catch(() => {});
         broadcastState();
         return false;
       }
@@ -909,9 +894,11 @@ export default defineBackground(() => {
       if (message.type === 'SET_FURIGANA') {
         state.showFurigana = message.enabled;
         void chrome.storage.local.set({ showFurigana: message.enabled }).catch(() => {});
-        const now = Date.now();
-        subtitleLines = subtitleLines.filter(
-          (l) => !l.isFinal || now - l.updatedAt <= LINE_EXPIRE_MS,
+        subtitleLines = pruneExpiredSubtitleLines(
+          subtitleLines,
+          Date.now(),
+          state.subtitleStyle.lineExpireSec * 1000,
+          state.subtitleStyle.maxLines,
         );
         if (state.status === 'listening' && state.tabId !== null && subtitleLines.length > 0) {
           void sendSubtitleToTab(state.tabId, subtitleLines, true);
@@ -924,12 +911,14 @@ export default defineBackground(() => {
         const clean = sanitizeSubtitleStyle(message.style);
         state.subtitleStyle = clean;
         void chrome.storage.local.set({ subtitleStyle: clean }).catch(() => {});
-        const now = Date.now();
-        subtitleLines = subtitleLines.filter(
-          (l) => !l.isFinal || now - l.updatedAt <= LINE_EXPIRE_MS,
+        subtitleLines = pruneExpiredSubtitleLines(
+          subtitleLines,
+          Date.now(),
+          clean.lineExpireSec * 1000,
+          clean.maxLines,
         );
-        if (state.status === 'listening' && state.tabId !== null && subtitleLines.length > 0) {
-          void sendSubtitleToTab(state.tabId, subtitleLines, true);
+        if (state.status === 'listening' && state.tabId !== null) {
+          void sendSubtitleToTab(state.tabId, subtitleLines, subtitleLines.length > 0);
         }
         broadcastState();
         return false;
@@ -944,28 +933,40 @@ export default defineBackground(() => {
       }
 
       if (message.type === 'SET_MODEL_CATALOG') {
-        const customModels = sanitizeCustomModels(message.customModels);
-        const hiddenModelIds = sanitizeHiddenModelIds(message.hiddenModelIds, customModels);
-        const visible = buildVisibleModels(hiddenModelIds, customModels);
-        const active = visible.find((m) => m.id === state.modelId) ?? visible[0]!;
-
-        state.customModels = customModels;
-        state.hiddenModelIds = hiddenModelIds;
-        if (active.id !== state.modelId) {
-          state.modelId = active.id;
-          state.quantId = active.defaultVariantId;
-        }
-
-        void chrome.storage.local
-          .set({
+        const saved = catalogWrites.then(async () => {
+          const { update } = message;
+          let { customModels, hiddenModelIds } = state;
+          if (update.action === 'add') {
+            customModels = sanitizeCustomModels([...customModels, update.model]);
+            if (customModels.length === state.customModels.length) {
+              throw new Error('This model is invalid or uses a filename already in the catalog.');
+            }
+          } else if (update.action === 'remove') {
+            customModels = customModels.filter((model) => model.id !== update.id);
+          } else if (update.action === 'set-builtin-visibility') {
+            hiddenModelIds = update.visible
+              ? hiddenModelIds.filter((id) => id !== update.id)
+              : [...hiddenModelIds, update.id];
+          }
+          hiddenModelIds = sanitizeHiddenModelIds(hiddenModelIds, customModels);
+          const visible = buildVisibleModels(hiddenModelIds, customModels);
+          const active = visible.find((model) => model.id === state.modelId);
+          const settings = {
             customModels,
             hiddenModelIds,
-            modelId: state.modelId,
-            quantId: state.quantId,
-          })
-          .catch(() => {});
-        broadcastState();
-        return false;
+            ...(!active && { modelId: visible[0]!.id, quantId: visible[0]!.defaultVariantId }),
+          };
+          await chrome.storage.local.set(settings);
+          Object.assign(state, settings);
+          broadcastState();
+          return { ok: true, customModels, hiddenModelIds };
+        });
+        catalogWrites = saved.then(() => {}, () => {});
+        saved.then(
+          sendResponse,
+          (error) => sendResponse({ error: error instanceof Error ? error.message : 'Could not save the model list.' }),
+        );
+        return true;
       }
 
       if (message.type === 'OFFSCREEN_STATUS') {
@@ -1000,6 +1001,8 @@ export default defineBackground(() => {
             updatedAt: Date.now(),
           },
           nextLineId,
+          state.subtitleStyle.maxLines,
+          state.subtitleStyle.lineExpireSec * 1000,
         );
         subtitleLines = pushed.lines;
         nextLineId = pushed.nextId;

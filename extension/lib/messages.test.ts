@@ -3,15 +3,19 @@ import {
   DEFAULT_SERVER_PORT,
   DEFAULT_SUBTITLE_STYLE,
   SPEAKER_COLORS,
+  formatRunnerBackendLabel,
   getSpeakerColor,
   hexToRgba,
   parsePortFromServerUrl,
   portToServerUrl,
+  pruneExpiredSubtitleLines,
   pushSubtitleLine,
+  resolveEffectiveTranslatorEngine,
   sanitizeDiarizationModel,
   sanitizeEndpointMechanism,
   sanitizePort,
   sanitizeProvider,
+  sanitizeRunnerBackend,
   sanitizeSubtitleStyle,
   sanitizeTranslatorEngine,
   sanitizeVadModel,
@@ -26,12 +30,25 @@ describe('subtitle style helpers', () => {
         bgOpacity: -10,
         textColor: 'red',
         bgColor: '#1a2b3c',
+        maxLines: 99,
+        lineExpireSec: 0,
       }),
     ).toEqual({
       fontSize: 56,
       bgOpacity: 0,
       textColor: '#ffffff',
       bgColor: '#1a2b3c',
+      maxLines: 5,
+      lineExpireSec: 1,
+    });
+    expect(
+      sanitizeSubtitleStyle({
+        maxLines: 0,
+        lineExpireSec: 99,
+      }),
+    ).toMatchObject({
+      maxLines: 1,
+      lineExpireSec: 15,
     });
   });
 
@@ -127,9 +144,38 @@ describe('subtitle style helpers', () => {
     expect(sanitizeProvider(undefined)).toBe('local');
 
     expect(sanitizeTranslatorEngine('hy-mt3')).toBe('hy-mt3');
+    expect(sanitizeTranslatorEngine('asr')).toBe('asr');
     expect(sanitizeTranslatorEngine('disabled')).toBe('disabled');
     expect(sanitizeTranslatorEngine('gemini')).toBe('disabled');
     expect(sanitizeTranslatorEngine(undefined)).toBe('disabled');
+
+    expect(
+      resolveEffectiveTranslatorEngine('disabled', { supportsDirectS2tt: true }),
+    ).toBe('disabled');
+    expect(
+      resolveEffectiveTranslatorEngine('asr', { supportsDirectS2tt: true }),
+    ).toBe('asr');
+    expect(
+      resolveEffectiveTranslatorEngine('hy-mt3', { supportsDirectS2tt: true }),
+    ).toBe('hy-mt3');
+    expect(
+      resolveEffectiveTranslatorEngine('asr', { supportsDirectS2tt: false }),
+    ).toBe('disabled');
+    expect(
+      resolveEffectiveTranslatorEngine('hy-mt3', { supportsDirectS2tt: false }),
+    ).toBe('hy-mt3');
+    expect(
+      resolveEffectiveTranslatorEngine('disabled', {
+        supportsDirectS2tt: true,
+        translateOnly: true,
+      }),
+    ).toBe('asr');
+    expect(
+      resolveEffectiveTranslatorEngine('hy-mt3', {
+        supportsDirectS2tt: true,
+        translateOnly: true,
+      }),
+    ).toBe('asr');
 
     expect(sanitizeVadModel('rms')).toBe('rms');
     expect(sanitizeVadModel('silero-v5')).toBe('silero-v5');
@@ -143,6 +189,19 @@ describe('subtitle style helpers', () => {
     expect(sanitizeDiarizationModel(undefined, false)).toBe('disabled');
     expect(sanitizeDiarizationModel('disabled', true)).toBe('disabled');
     expect(sanitizeDiarizationModel('nemotron-sortformer', false)).toBe('nemotron-sortformer');
+
+    expect(sanitizeRunnerBackend('vulkan')).toBe('vulkan');
+    expect(sanitizeRunnerBackend('cuda')).toBe('cuda');
+    expect(sanitizeRunnerBackend('metal')).toBe('metal');
+    expect(sanitizeRunnerBackend('cpu')).toBe('cpu');
+    expect(sanitizeRunnerBackend('invalid')).toBe('auto');
+    expect(sanitizeRunnerBackend(undefined)).toBe('auto');
+
+    expect(formatRunnerBackendLabel('auto')).toBe('Auto');
+    expect(formatRunnerBackendLabel('cuda')).toBe('CUDA');
+    expect(formatRunnerBackendLabel('vulkan')).toBe('Vulkan');
+    expect(formatRunnerBackendLabel('metal')).toBe('Metal');
+    expect(formatRunnerBackendLabel('cpu')).toBe('CPU');
   });
 
   test('drops a retracted interim while retaining finalized subtitle lines', () => {
@@ -153,5 +212,19 @@ describe('subtitle style helpers', () => {
       { text: '', isFinal: false, updatedAt: 1500 },
       3,
     )).toEqual({ lines: [finalized], nextId: 3 });
+  });
+
+  test('prunes expired finalized rows while keeping newer finalized and interim rows', () => {
+    const oldFinal = { id: 1, text: 'Old', isFinal: true, updatedAt: 1000 };
+    const recentFinal = { id: 2, text: 'Recent', isFinal: true, updatedAt: 3500 };
+    const activeInterim = { id: 3, text: 'Live', isFinal: false, updatedAt: 1000 };
+
+    expect(
+      pruneExpiredSubtitleLines([oldFinal, recentFinal, activeInterim], 5000, 4000),
+    ).toEqual([recentFinal, activeInterim]);
+
+    expect(
+      pruneExpiredSubtitleLines([oldFinal, recentFinal, activeInterim], 4500, 4000, 2),
+    ).toEqual([recentFinal, activeInterim]);
   });
 });

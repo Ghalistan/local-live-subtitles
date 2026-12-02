@@ -12,9 +12,10 @@ const MAX_SPEAKER_TAGS: usize = 3;
 
 static ORT_ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
 
-fn ort_environment() -> Result<&'static ort::environment::Environment, String> {
+fn ort_environment(ort_lib_path: &Path) -> Result<&'static ort::environment::Environment, String> {
     let res = ORT_ENV.get_or_init(|| {
-        ort::init()
+        ort::init_from(ort_lib_path)
+            .map_err(|e| format!("Failed to load ONNX Runtime {}: {e}", ort_lib_path.display()))?
             .with_name("live-subtitles")
             .with_telemetry(false)
             .build()
@@ -31,14 +32,20 @@ pub struct NemotronDiarizer {
 }
 
 impl NemotronDiarizer {
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let env = ort_environment()?;
+    pub fn load(model_path: &Path, ort_lib_path: &Path) -> Result<Self, String> {
+        let env = ort_environment(ort_lib_path)?;
         let config = ExecutionConfig::new()
             .with_intra_threads(4)
             .with_environment(env.clone());
 
-        let mut diarizer = Sortformer::with_config(path, Some(config), DiarizationConfig::default())
-            .map_err(|e| format!("Failed to load Nemotron diarizer {}: {e}", path.display()))?;
+        let mut diarizer =
+            Sortformer::with_config(model_path, Some(config), DiarizationConfig::default())
+                .map_err(|e| {
+                    format!(
+                        "Failed to load Nemotron diarizer {}: {e}",
+                        model_path.display()
+                    )
+                })?;
 
         // 0.64s buffer (480ms stride + 160ms right context) aligns closely with VAD finalization + Whisper latency.
         diarizer

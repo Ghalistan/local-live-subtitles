@@ -1,15 +1,21 @@
 use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 type DownloadLockMap = tokio::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
 static DOWNLOAD_LOCKS: OnceLock<DownloadLockMap> = OnceLock::new();
+static DOWNLOAD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static PART_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const PARALLEL_DOWNLOAD_MIN_BYTES: u64 = 16 * 1024 * 1024;
+const PARALLEL_DOWNLOAD_CONNECTIONS: usize = 4;
 
 pub const DEFAULT_REPO: &str = "ggerganov/whisper.cpp";
 pub const DEFAULT_FILENAME: &str = "ggml-large-v3-q5_0.bin";
@@ -252,10 +258,239 @@ fn unique_part_path(target: &std::path::Path) -> PathBuf {
     target.with_file_name(format!("{name}.part.{}-{seq}", std::process::id()))
 }
 
+fn download_client() -> &'static reqwest::Client {
+    DOWNLOAD_CLIENT.get_or_init(reqwest::Client::new)
+}
+
+pub fn parse_content_range_total(header: &str) -> Option<u64> {
+    let rest = header
+        .trim()
+        .strip_prefix("bytes ")
+        .or_else(|| header.trim().strip_prefix("BYTES "))?;
+    let (_range, total_str) = rest.rsplit_once('/')?;
+    let total = total_str.trim().parse::<u64>().ok()?;
+    (total > 0).then_some(total)
+}
+
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+fn update_ema_speed(
+    downloaded: u64,
+    last_bytes: &mut u64,
+    last_emit: &mut Instant,
+    ema_bps: &mut f64,
+) -> Option<u64> {
+    let dt = last_emit.elapsed().as_secs_f64();
+    if dt < 0.25 {
+        return None;
+    }
+    let delta = downloaded.saturating_sub(*last_bytes);
+    let inst_bps = delta as f64 / dt;
+    *ema_bps = if *ema_bps == 0.0 {
+        inst_bps
+    } else {
+        0.35 * inst_bps + 0.65 * *ema_bps
+    };
+    *last_bytes = downloaded;
+    *last_emit = Instant::now();
+    Some((*ema_bps >= 1.0).then_some(ema_bps.round() as u64).unwrap_or(0))
+}
+
+async fn stream_single_response<F>(
+    response: reqwest::Response,
+    part: &std::path::Path,
+    display_name: &str,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(Option<u8>, String, Option<u64>) + Send,
+{
+    let total = response.content_length();
+    let mut file = tokio::fs::File::create(part)
+        .await
+        .map_err(|e| format!("Failed to create {}: {e}", part.display()))?;
+
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    let mut last_bytes: u64 = 0;
+    let mut ema_bps: f64 = 0.0;
+    let mut stream = response.bytes_stream();
+
+    while let Some(item) = stream.next().await {
+        let chunk = item.map_err(|e| format!("Download error for {display_name}: {e}"))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Write error for {display_name}: {e}"))?;
+        downloaded += chunk.len() as u64;
+
+        if let Some(raw_speed) =
+            update_ema_speed(downloaded, &mut last_bytes, &mut last_emit, &mut ema_bps)
+        {
+            let pct = total.map(|t| ((downloaded * 100) / t.max(1)).min(99) as u8);
+            let speed_bps = (raw_speed > 0).then_some(raw_speed);
+            on_progress(pct, format!("Downloading {display_name}"), speed_bps);
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| format!("Flush error for {display_name}: {e}"))?;
+    Ok(())
+}
+
+async fn download_parallel_ranges<F>(
+    client: &reqwest::Client,
+    part: &std::path::Path,
+    download_url: &str,
+    display_name: &str,
+    total: u64,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(Option<u8>, String, Option<u64>) + Send,
+{
+    let file = tokio::fs::File::create(part)
+        .await
+        .map_err(|e| format!("Failed to create {}: {e}", part.display()))?;
+    file.set_len(total)
+        .await
+        .map_err(|e| format!("Failed to preallocate {}: {e}", part.display()))?;
+    drop(file);
+
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let chunk_size = total.div_ceil(PARALLEL_DOWNLOAD_CONNECTIONS as u64);
+    let mut workers = FuturesUnordered::new();
+    let mut abort_handles = Vec::with_capacity(PARALLEL_DOWNLOAD_CONNECTIONS);
+
+    for idx in 0..PARALLEL_DOWNLOAD_CONNECTIONS {
+        let start = (idx as u64) * chunk_size;
+        if start >= total {
+            break;
+        }
+        let end = (((idx as u64) + 1) * chunk_size).min(total) - 1;
+        let expected_len = end - start + 1;
+
+        let client = client.clone();
+        let url = download_url.to_string();
+        let part_path = part.to_path_buf();
+        let label = display_name.to_string();
+        let downloaded_ref = Arc::clone(&downloaded);
+
+        let handle = tokio::spawn(async move {
+            let resp = client
+                .get(&url)
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                .send()
+                .await
+                .map_err(|e| format!("Failed to request {url}: {e}"))?;
+            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(format!(
+                    "Range request failed for {label}: HTTP {}",
+                    resp.status()
+                ));
+            }
+
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&part_path)
+                .await
+                .map_err(|e| format!("Failed to open {}: {e}", part_path.display()))?;
+            file.seek(SeekFrom::Start(start))
+                .await
+                .map_err(|e| format!("Seek error for {label}: {e}"))?;
+
+            let mut written: u64 = 0;
+            let mut stream = resp.bytes_stream();
+            while let Some(item) = stream.next().await {
+                let chunk = item.map_err(|e| format!("Download error for {label}: {e}"))?;
+                let next_written = written + chunk.len() as u64;
+                if next_written > expected_len {
+                    return Err(format!("Range overflow for {label}"));
+                }
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| format!("Write error for {label}: {e}"))?;
+                written = next_written;
+                downloaded_ref.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+            if written != expected_len {
+                return Err(format!(
+                    "Incomplete range for {label}: got {written} of {expected_len} bytes"
+                ));
+            }
+            file.flush()
+                .await
+                .map_err(|e| format!("Flush error for {label}: {e}"))?;
+            Ok(())
+        });
+
+        abort_handles.push(handle.abort_handle());
+        workers.push(handle);
+    }
+
+    let _abort_guard = AbortOnDrop(abort_handles);
+    let mut last_emit = Instant::now();
+    let mut last_bytes: u64 = 0;
+    let mut ema_bps: f64 = 0.0;
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    while !workers.is_empty() {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let cur = downloaded.load(Ordering::Relaxed);
+                if let Some(raw_speed) = update_ema_speed(cur, &mut last_bytes, &mut last_emit, &mut ema_bps) {
+                    let pct = ((cur * 100) / total.max(1)).min(99) as u8;
+                    let speed_bps = (raw_speed > 0).then_some(raw_speed);
+                    on_progress(Some(pct), format!("Downloading {display_name}"), speed_bps);
+                }
+            }
+            next = workers.next() => {
+                match next {
+                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(err))) => return Err(err),
+                    Some(Err(err)) => return Err(format!("Download worker failed for {display_name}: {err}")),
+                    None => break,
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) async fn download_url_to_path<F>(
     target: &std::path::Path,
     download_url: &str,
     display_name: &str,
+    on_progress: &mut F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(Option<u8>, String, Option<u64>) + Send,
+{
+    download_url_to_path_with_threshold(
+        target,
+        download_url,
+        display_name,
+        PARALLEL_DOWNLOAD_MIN_BYTES,
+        on_progress,
+    )
+    .await
+}
+
+async fn download_url_to_path_with_threshold<F>(
+    target: &std::path::Path,
+    download_url: &str,
+    display_name: &str,
+    parallel_min_bytes: u64,
     on_progress: &mut F,
 ) -> Result<PathBuf, String>
 where
@@ -282,62 +517,52 @@ where
 
     on_progress(Some(0), format!("Downloading {display_name}..."), None);
 
-    let client = reqwest::Client::new();
-    let response = client
+    let client = download_client();
+    let probe_resp = client
         .get(download_url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
         .send()
         .await
         .map_err(|e| format!("Failed to request {download_url}: {e}"))?;
 
-    if !response.status().is_success() {
-        return Err(format!(
-            "Failed to download {display_name}: HTTP {}",
-            response.status()
-        ));
-    }
-
-    let total = response.content_length();
     let part = unique_part_path(target);
-    let mut file = tokio::fs::File::create(&part)
-        .await
-        .map_err(|e| format!("Failed to create {}: {e}", part.display()))?;
     let mut part_guard = TempFileGuard(Some(part.clone()));
 
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now();
-    let mut last_bytes: u64 = 0;
-    let mut ema_bps: f64 = 0.0;
-    let mut stream = response.bytes_stream();
+    if probe_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        let total = probe_resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total);
+        drop(probe_resp);
 
-    while let Some(item) = stream.next().await {
-        let chunk = item.map_err(|e| format!("Download error for {display_name}: {e}"))?;
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("Write error for {display_name}: {e}"))?;
-        downloaded += chunk.len() as u64;
-
-        let dt = last_emit.elapsed().as_secs_f64();
-        if dt >= 0.25 {
-            let delta = downloaded.saturating_sub(last_bytes);
-            let inst_bps = delta as f64 / dt;
-            ema_bps = if ema_bps == 0.0 {
-                inst_bps
-            } else {
-                0.35 * inst_bps + 0.65 * ema_bps
-            };
-            last_bytes = downloaded;
-            last_emit = Instant::now();
-
-            let pct = total.map(|t| ((downloaded * 100) / t.max(1)).min(99) as u8);
-            let speed_bps = (ema_bps >= 1.0).then_some(ema_bps.round() as u64);
-            on_progress(pct, format!("Downloading {display_name}"), speed_bps);
+        if let Some(total) = total
+            && total >= parallel_min_bytes
+        {
+            download_parallel_ranges(client, &part, download_url, display_name, total, on_progress)
+                .await?;
+        } else {
+            let response = client
+                .get(download_url)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to request {download_url}: {e}"))?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "Failed to download {display_name}: HTTP {}",
+                    response.status()
+                ));
+            }
+            stream_single_response(response, &part, display_name, on_progress).await?;
         }
+    } else if probe_resp.status().is_success() {
+        stream_single_response(probe_resp, &part, display_name, on_progress).await?;
+    } else {
+        return Err(format!(
+            "Failed to download {display_name}: HTTP {}",
+            probe_resp.status()
+        ));
     }
-
-    file.flush()
-        .await
-        .map_err(|e| format!("Flush error for {display_name}: {e}"))?;
-    drop(file);
 
     tokio::fs::rename(&part, target)
         .await
@@ -517,5 +742,148 @@ mod tests {
         }
         assert!(keep_path.exists());
         let _ = std::fs::remove_file(&keep_path);
+    }
+
+    #[test]
+    fn parses_content_range_total_safely() {
+        assert_eq!(parse_content_range_total("bytes 0-0/1024"), Some(1024));
+        assert_eq!(parse_content_range_total("bytes 10-20/999999"), Some(999999));
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+        assert_eq!(parse_content_range_total("bytes 0-0/0"), None);
+        assert_eq!(parse_content_range_total("items 0-0/10"), None);
+    }
+
+    async fn serve_test_payload(
+        payload: Arc<Vec<u8>>,
+        support_range: bool,
+    ) -> (std::net::SocketAddr, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncBufReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let range_hits = Arc::new(AtomicU64::new(0));
+        let hits_clone = Arc::clone(&range_hits);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload = Arc::clone(&payload);
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(&mut socket);
+                    let mut range_hdr: Option<String> = None;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            return;
+                        };
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("range")
+                        {
+                            range_hdr = Some(v.trim().to_string());
+                        }
+                    }
+
+                    if support_range
+                        && let Some(raw) = range_hdr
+                        && let Some(spec) = raw.strip_prefix("bytes=")
+                        && let Some((s_str, e_str)) = spec.split_once('-')
+                        && let (Ok(start), Ok(end)) =
+                            (s_str.parse::<usize>(), e_str.parse::<usize>())
+                    {
+                        let end = end.min(payload.len().saturating_sub(1));
+                        if start <= end && start < payload.len() {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                            let slice = &payload[start..=end];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                                slice.len(),
+                                start,
+                                end,
+                                payload.len()
+                            );
+                            let _ = socket.write_all(hdr.as_bytes()).await;
+                            let _ = socket.write_all(slice).await;
+                            return;
+                        }
+                    }
+
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(&payload).await;
+                });
+            }
+        });
+        (addr, range_hits, task)
+    }
+
+    #[tokio::test]
+    async fn downloads_parallel_ranges_when_supported_and_above_threshold() {
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected = Arc::new(payload);
+        let (addr, range_hits, server_task) =
+            serve_test_payload(Arc::clone(&expected), true).await;
+
+        let target = std::env::temp_dir().join(format!(
+            "live-subtitles-parallel-test-{}.bin",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_file(&target).await;
+
+        let url = format!("http://{addr}/model.bin");
+        let res = download_url_to_path_with_threshold(
+            &target,
+            &url,
+            "model.bin",
+            64 * 1024,
+            &mut |_pct, _label, _bps| {},
+        )
+        .await;
+
+        server_task.abort();
+        assert_eq!(res.unwrap(), target);
+        let actual = tokio::fs::read(&target).await.unwrap();
+        let _ = tokio::fs::remove_file(&target).await;
+        assert_eq!(actual, *expected);
+        assert!(range_hits.load(Ordering::Relaxed) >= 4);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_single_stream_without_range_support() {
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+        let expected = Arc::new(payload);
+        let (addr, range_hits, server_task) =
+            serve_test_payload(Arc::clone(&expected), false).await;
+
+        let target = std::env::temp_dir().join(format!(
+            "live-subtitles-single-test-{}.bin",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_file(&target).await;
+
+        let url = format!("http://{addr}/model.bin");
+        let res = download_url_to_path_with_threshold(
+            &target,
+            &url,
+            "model.bin",
+            64 * 1024,
+            &mut |_pct, _label, _bps| {},
+        )
+        .await;
+
+        server_task.abort();
+        assert_eq!(res.unwrap(), target);
+        let actual = tokio::fs::read(&target).await.unwrap();
+        let _ = tokio::fs::remove_file(&target).await;
+        assert_eq!(actual, *expected);
+        assert_eq!(range_hits.load(Ordering::Relaxed), 0);
     }
 }

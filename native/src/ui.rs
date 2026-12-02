@@ -1,6 +1,6 @@
 use crate::state::{
-    DEFAULT_PORT, SharedState, StateSnapshot, TranscriptLine, extract_port, format_local_addr,
-    parse_port_input,
+    DEFAULT_PORT, NetworkLogEntry, SharedState, StateSnapshot, TranscriptLine, extract_port,
+    format_local_addr, parse_port_input,
 };
 use eframe::egui;
 use std::path::Path;
@@ -196,10 +196,35 @@ fn copy_to_system_clipboard(ctx: &egui::Context, text: &str) {
     mirror_linux_clipboard(text);
 }
 
+fn network_time(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!(
+        "+{:02}:{:02}:{:02}.{:03}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        elapsed.subsec_millis(),
+    )
+}
+
+fn network_outcome(entry: &NetworkLogEntry) -> String {
+    match entry.duration {
+        Some(duration) => format!("{} · {} ms", entry.outcome, duration.as_millis()),
+        None => entry.outcome.clone(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DesktopTab {
+    Transcript,
+    Settings,
+    Network,
+}
+
 struct LiveSubtitlesApp<F> {
     state: SharedState,
     on_exit: F,
-    show_settings: bool,
+    tab: DesktopTab,
     port_input: String,
     local_port_error: Option<String>,
     copied_until: Option<Instant>,
@@ -217,7 +242,7 @@ impl<F> LiveSubtitlesApp<F> {
         Self {
             state,
             on_exit,
-            show_settings: false,
+            tab: DesktopTab::Transcript,
             port_input,
             local_port_error: None,
             copied_until: None,
@@ -236,6 +261,103 @@ impl<F> LiveSubtitlesApp<F> {
                 self.local_port_error = Some(err);
             }
         }
+    }
+
+    fn copy_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        enabled: bool,
+        text: impl FnOnce() -> String,
+    ) {
+        let showing_copied = self
+            .copied_until
+            .is_some_and(|until| Instant::now() < until);
+        if showing_copied {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        let label = if showing_copied { "Copied!" } else { label };
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            let text = text();
+            copy_to_system_clipboard(ui.ctx(), &text);
+            self.last_button_copied = Some(text);
+            self.copied_until = Some(Instant::now() + Duration::from_millis(1500));
+        }
+    }
+
+    fn show_network_log(&mut self, ui: &mut egui::Ui) {
+        let mut log = self.state.network_log();
+        let secondary_text = egui::Color32::from_rgb(148, 163, 184);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Time since app start").color(secondary_text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!log.is_empty(), egui::Button::new("Clear Log"))
+                    .clicked()
+                {
+                    self.state.clear_network_log();
+                    self.copied_until = None;
+                    log.clear();
+                }
+                self.copy_button(ui, "Copy Log", !log.is_empty(), || {
+                    log.iter()
+                        .map(|entry| {
+                            format!(
+                                "{}  {}  {}",
+                                network_time(entry.elapsed),
+                                entry.operation,
+                                network_outcome(entry),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            });
+        });
+
+        if log.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(
+                    "No network activity yet. Run Test Connection in the extension to see the result.",
+                )
+                .color(secondary_text),
+            );
+            return;
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("network-log")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for entry in &log {
+                    ui.horizontal_top(|ui| {
+                        ui.label(
+                            egui::RichText::new(network_time(entry.elapsed))
+                                .monospace()
+                                .small()
+                                .color(secondary_text),
+                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&entry.operation).strong())
+                                    .wrap(),
+                            );
+                            let outcome = egui::RichText::new(network_outcome(entry)).small();
+                            let outcome = if entry.is_error {
+                                outcome.color(egui::Color32::from_rgb(253, 164, 175))
+                            } else {
+                                outcome.color(secondary_text)
+                            };
+                            ui.add(egui::Label::new(outcome).wrap());
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.separator();
+                }
+            });
     }
 }
 
@@ -274,47 +396,39 @@ impl<F: FnMut()> eframe::App for LiveSubtitlesApp<F> {
                             .color(egui::Color32::from_rgb(148, 163, 184)),
                     );
                 }
+            });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let toggle_label = if self.show_settings {
-                        "Transcript"
-                    } else {
-                        "Settings"
-                    };
-                    if ui.button(toggle_label).clicked() {
-                        self.show_settings = !self.show_settings;
-                        if self.show_settings {
-                            self.port_input = extract_port(&snap.server_addr).to_string();
-                            self.local_port_error = None;
-                        }
+            ui.horizontal(|ui| {
+                let previous = self.tab;
+                ui.selectable_value(&mut self.tab, DesktopTab::Transcript, "Transcript");
+                ui.selectable_value(&mut self.tab, DesktopTab::Settings, "Settings");
+                ui.selectable_value(&mut self.tab, DesktopTab::Network, "Network");
+                if self.tab != previous {
+                    self.copied_until = None;
+                    if self.tab == DesktopTab::Settings {
+                        self.port_input = extract_port(&snap.server_addr).to_string();
+                        self.local_port_error = None;
                     }
-                    if !self.show_settings {
+                }
+                if self.tab == DesktopTab::Transcript {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Clear").clicked() {
                             self.state.clear_history();
                         }
                         let copy_text = build_copy_text(&snap);
-                        let showing_copied = self
-                            .copied_until
-                            .is_some_and(|until| Instant::now() < until);
-                        if showing_copied {
-                            ctx.request_repaint_after(Duration::from_millis(250));
-                        }
-                        let copy_label = if showing_copied { "Copied!" } else { "Copy" };
-                        if ui
-                            .add_enabled(!copy_text.is_empty(), egui::Button::new(copy_label))
-                            .clicked()
-                        {
-                            self.last_button_copied = Some(copy_text.clone());
-                            copy_to_system_clipboard(&ctx, &copy_text);
-                            self.copied_until = Some(Instant::now() + Duration::from_millis(1500));
-                        }
-                    }
-                });
+                        self.copy_button(ui, "Copy", !copy_text.is_empty(), || copy_text);
+                    });
+                }
             });
 
             ui.separator();
 
-            if self.show_settings {
+            if self.tab == DesktopTab::Network {
+                self.show_network_log(ui);
+                return;
+            }
+
+            if self.tab == DesktopTab::Settings {
                 egui::Frame::group(ui.style())
                     .fill(egui::Color32::from_rgb(20, 25, 36))
                     .corner_radius(6.0)
@@ -512,6 +626,26 @@ pub fn run_window(state: SharedState, on_exit: impl FnMut()) -> eframe::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_network_event_time_and_duration() {
+        let entry = NetworkLogEntry {
+            elapsed: Duration::from_millis(3_663_042),
+            operation: "ElevenLabs connection test".into(),
+            outcome: "HTTP 401".into(),
+            duration: Some(Duration::from_millis(121)),
+            is_error: true,
+        };
+        assert_eq!(network_time(entry.elapsed), "+01:01:03.042");
+        assert_eq!(network_outcome(&entry), "HTTP 401 · 121 ms");
+        assert_eq!(
+            network_outcome(&NetworkLogEntry {
+                duration: None,
+                ..entry
+            }),
+            "HTTP 401",
+        );
+    }
 
     #[test]
     fn builds_copy_text_from_history_interim_or_activity() {

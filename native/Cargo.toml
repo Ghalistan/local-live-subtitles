@@ -1,6 +1,6 @@
 [package]
 name = "live-subtitles-native"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
@@ -9,8 +9,8 @@ base64 = "0.22"
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
 futures-util = "0.3"
 lindera = { version = "6", features = ["embed-ipadic"] }
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "tls-native", "api-31"] }
-parakeet-rs = { version = "0.4.4", default-features = false, features = ["cpu", "sortformer", "api-31"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-24"] }
+parakeet-rs = { version = "0.4.4", default-features = false, features = ["cpu", "sortformer", "load-dynamic", "api-24"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"

@@ -83,6 +83,23 @@ impl CloudSpeechProvider {
             .map_err(|_| format!("Timed out connecting to {label}."))?
     }
 
+    pub async fn test_connection(
+        self,
+        api_key: &str,
+        requested_model_id: Option<&str>,
+    ) -> Result<(), String> {
+        let model_id = self.model_id(requested_model_id)?;
+        let mut socket = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.connect(api_key, "auto", model_id),
+        )
+        .await
+        .map_err(|_| format!("Timed out connecting to {}.", self.label()))??;
+        // Session readiness confirms authentication. Bound the best-effort close separately.
+        let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
+        Ok(())
+    }
+
     fn request(
         self,
         api_key: &str,
@@ -149,7 +166,7 @@ impl CloudSpeechProvider {
             .to_owned();
         let tcp = TcpStream::connect((host.as_str(), 443))
             .await
-            .map_err(|err| format!("Could not connect to {label}: {err}"))?;
+            .map_err(|err| format!("TCP connection to {label} failed: {err}"))?;
         let _ = tcp.set_nodelay(true);
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -169,7 +186,14 @@ impl CloudSpeechProvider {
         let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
             .await
             .map_err(|err| match err {
-                Error::Http(response) => self.http_error(response.status().as_u16()),
+                Error::Http(response) => self.handshake_http_error(
+                    response.status().as_u16(),
+                    response.body().as_deref().unwrap_or_default(),
+                ),
+                Error::Io(err) => format!("{label} WebSocket handshake failed: {err}"),
+                Error::Protocol(_) => {
+                    format!("{label} WebSocket upgrade returned an invalid response.")
+                }
                 _ => format!("{label} WebSocket handshake failed."),
             })?;
 
@@ -184,11 +208,19 @@ impl CloudSpeechProvider {
             }
         }
 
-        while let Some(Ok(frame)) = socket.next().await {
+        while let Some(frame) = socket.next().await {
+            let frame = frame
+                .map_err(|_| format!("{label} WebSocket read failed during session setup."))?;
             let payload = match frame {
                 Message::Text(text) => serde_json::from_str::<Value>(text.as_str()),
                 Message::Binary(bytes) => serde_json::from_slice::<Value>(&bytes),
-                Message::Close(_) => break,
+                Message::Close(Some(frame)) => {
+                    let code = u16::from(frame.code);
+                    return Err(format!(
+                        "{label} closed the WebSocket (code {code}) before the session started."
+                    ));
+                }
+                Message::Close(None) => break,
                 _ => continue,
             }
             .map_err(|_| format!("{label} returned an invalid setup response."))?;
@@ -226,6 +258,9 @@ impl CloudSpeechProvider {
 
     fn http_error(self, status: u16) -> String {
         let detail = match status {
+            403 if self == Self::ElevenLabs => {
+                " Check your speech-to-text permissions and API key IP allowlist."
+            }
             401 | 403 => " Check your API key and speech-to-text permissions.",
             402 => " Check your account credits and usage limits.",
             429 => " Check your usage limits or try again later.",
@@ -235,6 +270,38 @@ impl CloudSpeechProvider {
             "{} rejected the speech session (HTTP {status}).{detail}",
             self.label()
         )
+    }
+
+    fn handshake_http_error(self, status: u16, body: &[u8]) -> String {
+        if self == Self::ElevenLabs
+            && let Ok(payload) = serde_json::from_slice::<Value>(body)
+        {
+            let detail = &payload["detail"];
+            for code in ["code", "status"]
+                .into_iter()
+                .filter_map(|field| detail[field].as_str())
+            {
+                // Only recognized codes are safe to surface. The provider's message can echo secrets.
+                let hint = match code {
+                    "invalid_api_key" | "missing_api_key" => "Check the API key in Settings.",
+                    "insufficient_permissions" | "missing_permissions" => {
+                        "Enable Speech to Text access for this API key."
+                    }
+                    "unaccepted_terms" => "Accept the Scribe terms in your ElevenLabs dashboard.",
+                    "model_access_denied" | "feature_not_available" | "subscription_required" => {
+                        "Check your model access and subscription plan."
+                    }
+                    "insufficient_credits" | "quota_exceeded" => {
+                        "Check your account credits and usage limits."
+                    }
+                    _ => continue,
+                };
+                return format!(
+                    "ElevenLabs rejected the WebSocket upgrade (HTTP {status}, {code}). {hint}"
+                );
+            }
+        }
+        self.http_error(status)
     }
 
     fn response_error(self, payload: &Value) -> Option<String> {
@@ -265,7 +332,9 @@ impl CloudSpeechProvider {
                     }
                     _ => return None,
                 };
-                Some(format!("ElevenLabs speech session failed. {detail}"))
+                Some(format!(
+                    "ElevenLabs speech session failed ({message_type}). {detail}"
+                ))
             }
         }
     }
@@ -424,6 +493,18 @@ mod tests {
         assert!(!is_elevenlabs_model_id(&"x".repeat(129)));
     }
 
+    #[tokio::test]
+    async fn connection_test_rejects_malformed_credentials_without_exposing_them() {
+        for provider in [Soniox, ElevenLabs] {
+            let err = provider
+                .test_connection("dummy\ncredential", None)
+                .await
+                .unwrap_err();
+            assert!(err.contains("Invalid characters"));
+            assert!(!err.contains("dummy"));
+        }
+    }
+
     #[test]
     fn soniox_accumulates_stable_tokens_and_replaces_partial_tokens() {
         let mut transcript = CloudSpeechTranscript::new(Soniox);
@@ -467,6 +548,30 @@ mod tests {
         let err = transcript
             .handle(br#"{"message_type":"auth_error","error":"secret-key"}"#)
             .unwrap_err();
-        assert!(err.contains("API key") && !err.contains("secret-key"));
+        assert!(
+            err.contains("auth_error") && err.contains("API key") && !err.contains("secret-key")
+        );
+    }
+
+    #[test]
+    fn elevenlabs_upgrade_reports_allowlisted_codes_only() {
+        let invalid = ElevenLabs.handshake_http_error(
+            401,
+            br#"{"detail":{"code":"invalid_api_key","message":"secret-key"}}"#,
+        );
+        assert!(invalid.contains("HTTP 401, invalid_api_key"));
+        assert!(!invalid.contains("secret-key"));
+
+        let legacy =
+            ElevenLabs.handshake_http_error(403, br#"{"detail":{"status":"missing_permissions"}}"#);
+        assert!(legacy.contains("HTTP 403, missing_permissions"));
+
+        let unknown = ElevenLabs.handshake_http_error(
+            403,
+            br#"{"detail":{"code":"secret-key","message":"private text"}}"#,
+        );
+        assert!(unknown.contains("HTTP 403"));
+        assert!(unknown.contains("IP allowlist"));
+        assert!(!unknown.contains("secret-key") && !unknown.contains("private text"));
     }
 }

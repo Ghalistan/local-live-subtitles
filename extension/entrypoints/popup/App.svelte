@@ -1,19 +1,18 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import CollapsibleCard from './CollapsibleCard.svelte';
+  import { testCloudConnection } from '../../lib/cloudConnection';
   import {
     DEFAULT_GOOGLE_TARGET_LANGUAGE,
     DEFAULT_TRANSLATOR_TARGET_LANGUAGE,
-    GOOGLE_TARGET_LANGUAGES,
     GOOGLE_TRANSLATE_ONLY_TARGETS,
     fetchGoogleModelsViaServer,
-    getGoogleModelBadge,
     googleModelSupportsDirectS2tt,
     pickDefaultGoogleModel,
-    sanitizeGoogleTargetLanguage,
     sanitizeTranslatorTargetLanguage,
     type GoogleModelInfo,
   } from '../../lib/gemini';
+  import { checkHuggingFaceModel, type HuggingFaceModelPreview } from '../../lib/huggingface';
   import {
     CLOUD_PROVIDERS,
     DEFAULT_DIARIZATION_MODEL,
@@ -25,13 +24,16 @@
     DIARIZATION_MODELS,
     ENDPOINT_MECHANISMS,
     VAD_MODELS,
+    formatRunnerBackendLabel,
     hexToRgba,
     parsePortFromServerUrl,
     portToServerUrl,
+    resolveEffectiveTranslatorEngine,
     sanitizeDiarizationModel,
     sanitizeEndpointMechanism,
     sanitizePort,
     sanitizeProvider,
+    sanitizeRunnerBackend,
     sanitizeSubtitleStyle,
     sanitizeTranslatorEngine,
     sanitizeVadModel,
@@ -40,7 +42,10 @@
     type DiarizationModel,
     type EndpointMechanism,
     type ExtensionState,
+    type ModelCatalogUpdate,
     type ProviderKind,
+    type RunnerBackend,
+    type RunnerStatus,
     type SubtitleStyle,
     type TranslatorEngine,
     type VadModel,
@@ -53,9 +58,11 @@
     DEFAULT_SERVER_URL,
     DEFAULT_TARGET_LANGUAGE,
     LANGUAGES,
-    TARGET_LANGUAGES,
+    buildAsrModelGroups,
     buildFilenameLabelMap,
     buildVisibleModels,
+    conflictsWithBuiltinModel,
+    filterAsrModelGroups,
     formatBytes,
     formatSpeedMBps,
     isValidCustomFilename,
@@ -63,16 +70,22 @@
     parseModelVariants,
     pickVariantForModel,
     resolveModelSource,
-    sanitizeTargetLanguage,
+    type AsrDropdownOption,
     type CustomModelDefinition,
     type DiscoveredModelVariant,
     type ModelEntry,
-    type TargetLanguage,
   } from '../../lib/models';
 
   type ServerHealth = 'checking' | 'online' | 'offline';
   type LocalFileInfo = { filename: string; bytes: number; supportsDirectS2tt?: boolean };
   type PopupTab = 'model' | 'display' | 'settings';
+  type TranslationDropdownOption = {
+    id: TranslatorEngine;
+    label: string;
+    description: string;
+    badge?: string;
+    badgeTone?: 'ok' | 'live' | 'muted';
+  };
 
   const appVersion = `v${chrome.runtime.getManifest().version || '0.1.0'}`;
   const apiKeyLinks: Record<CloudProvider, string> = {
@@ -138,7 +151,6 @@
   let showApiKey = $state(false);
   let googleModels = $state<GoogleModelInfo[]>([]);
   let selectedGoogleModelId = $state('');
-  let googleTargetLanguage = $state(DEFAULT_GOOGLE_TARGET_LANGUAGE);
   let translatorEngine = $state<TranslatorEngine>(DEFAULT_TRANSLATOR_ENGINE);
   let translatorTargetLanguage = $state(DEFAULT_TRANSLATOR_TARGET_LANGUAGE);
   let hyMt3Bytes = $state<number | null>(null);
@@ -152,9 +164,11 @@
   let apiKeyStatus = $state('');
   let apiKeyError = $state('');
   let savingApiKey = $state(false);
-  let googleModelSearch = $state('');
+  let testingApiKey = $state(false);
+  const apiKeyPending = $derived(savingApiKey || testingApiKey || googleModelsLoading);
+  let asrModelSearch = $state('');
+  let translationModelSearch = $state('');
   let selectedLanguage = $state(DEFAULT_LANGUAGE);
-  let targetLanguage = $state<TargetLanguage>(DEFAULT_TARGET_LANGUAGE);
   let showFurigana = $state(true);
   let enableDiarization = $state(false);
   let enableVadEndpointing = $state(true);
@@ -170,26 +184,35 @@
   let newCustomDesc = $state('');
   let newCustomRepo = $state('');
   let newCustomFilename = $state('');
+  let customModelUrl = $state('');
+  let huggingFacePreview = $state<HuggingFaceModelPreview | null>(null);
+  let checkingModel = $state(false);
+  let modelCheckError = $state('');
+  let savingCatalog = $state(false);
   let catalogError = $state<string | null>(null);
 
   let localError = $state<string | null>(null);
   let deletingFilename = $state<string | null>(null);
   const deleting = $derived(deletingFilename !== null);
   let openSections = $state({
-    pipeline: false,
-    features: true,
-    subtitleStyle: true,
-    cloudApi: true,
-    serverConnection: true,
-    modelList: true,
-    downloadedModels: true,
+    features: false,
+    subtitleStyle: false,
+    cloudApi: false,
+    serverConnection: false,
+    modelRunners: false,
+    modelList: false,
+    downloadedModels: false,
   });
   let serverHealth = $state<ServerHealth>('checking');
   let nativeFiles = $state<Record<string, LocalFileInfo>>({});
   let nativeCacheDir = $state('');
+  let runners = $state<RunnerStatus[]>([]);
+  let selectedRunnerBackends = $state<Record<string, RunnerBackend>>({});
 
   let modelMenuOpen = $state(false);
   let dropdownRef = $state<HTMLDivElement | null>(null);
+  let translationMenuOpen = $state(false);
+  let translationDropdownRef = $state<HTMLDivElement | null>(null);
 
   const activePort = $derived(parsePortFromServerUrl(statusState.serverUrl || DEFAULT_SERVER_URL));
   const activeServerUrl = $derived(portToServerUrl(activePort));
@@ -220,6 +243,23 @@
   const unlistedLocalFiles = $derived(
     localFileList.filter((file) => !filenameLabelMap.has(file.filename)),
   );
+  const importedModelId = $derived(huggingFacePreview && `custom:${huggingFacePreview.repo.toLowerCase()}`);
+  const addableVariants = $derived.by(() => {
+    const preview = huggingFacePreview;
+    if (!preview) return [];
+    return preview.variants.filter(({ filename }) =>
+      !customModels.some((model) =>
+        model.filename === filename || model.variants?.some((variant) => variant.filename === filename),
+      ) && !conflictsWithBuiltinModel(filename, preview.repo),
+    );
+  });
+  const importUnavailable = $derived.by(() => {
+    if (!huggingFacePreview) return '';
+    if (huggingFacePreview.unavailableReason) return huggingFacePreview.unavailableReason;
+    if (customModels.some((model) => model.id === importedModelId)) return 'This model is already in your list.';
+    if (!addableVariants.length) return 'These model filenames are already used by other models.';
+    return '';
+  });
   const totalDownloadedBytes = $derived(
     localFileList.reduce((sum, file) => sum + file.bytes, 0),
   );
@@ -230,7 +270,13 @@
         ? '0'
         : `${localFileList.length} · ${formatBytes(totalDownloadedBytes)}`,
   );
-  const isJapaneseOnly = $derived(Boolean(selectedModel.japaneseOnly));
+  const installedRunnerCount = $derived(runners.filter((r) => r.installed).length);
+  const runnersMeta = $derived(
+    serverHealth !== 'online' || runners.length === 0
+      ? ''
+      : `${installedRunnerCount}/${runners.length} ready`,
+  );
+  const isJapaneseOnly = $derived(Boolean(modelSource?.japaneseOnly ?? selectedModel.japaneseOnly));
   const supportsDirectS2tt = $derived.by(() => {
     if (
       selectedModel.isCustom &&
@@ -239,7 +285,7 @@
     ) {
       return localFileInfo.supportsDirectS2tt;
     }
-    return Boolean(selectedModel.supportsDirectS2tt);
+    return Boolean(modelSource?.supportsDirectS2tt ?? selectedModel.supportsDirectS2tt);
   });
   const isDownloading = $derived(statusState.downloadingFilename !== null);
   const isCapturingState = $derived(
@@ -262,70 +308,133 @@
   const selectedGoogleModel = $derived(
     pickDefaultGoogleModel(googleModels, selectedGoogleModelId),
   );
-  const filteredGoogleModels = $derived.by(() => {
-    const q = googleModelSearch.trim().toLowerCase();
-    if (!q) return googleModels;
-    return googleModels.filter(
-      (m) =>
-        m.displayName.toLowerCase().includes(q) ||
-        m.id.toLowerCase().includes(q) ||
-        m.description.toLowerCase().includes(q),
-    );
+  const downloadedFilenameSet = $derived(new Set(Object.keys(nativeFiles)));
+  const asrModelGroups = $derived(
+    buildAsrModelGroups({
+      localModels: visibleModels,
+      downloadedFilenames: downloadedFilenameSet,
+      googleModels,
+      hasGeminiApiKey,
+      elevenLabsModels: statusState.elevenLabsModels,
+      hasElevenLabsApiKey: Boolean(statusState.speechApiKeys.elevenlabs),
+      hasSonioxApiKey: Boolean(statusState.speechApiKeys.soniox),
+    }),
+  );
+  const filteredAsrModelGroups = $derived(filterAsrModelGroups(asrModelGroups, asrModelSearch));
+  const activeAsrOptionKey = $derived.by(() => {
+    if (provider === 'google') {
+      return selectedGoogleModel ? `google:${selectedGoogleModel.id}` : 'google:default';
+    }
+    if (provider === 'elevenlabs') {
+      const id = statusState.elevenLabsModelId;
+      return id && statusState.elevenLabsModels.some((m) => m.id === id)
+        ? `elevenlabs:${id}`
+        : 'elevenlabs:default';
+    }
+    if (provider === 'soniox') {
+      return 'soniox:realtime';
+    }
+    return `local:${selectedModel.id}`;
+  });
+  const selectedAsrOption = $derived.by(() => {
+    for (const group of asrModelGroups) {
+      const match = group.options.find((option) => option.key === activeAsrOptionKey);
+      if (match) return match;
+    }
+    return asrModelGroups[0]!.options[0]!;
   });
   const googleSupportsDirectS2tt = $derived(
     selectedGoogleModel ? googleModelSupportsDirectS2tt(selectedGoogleModel.kind) : false,
   );
-  const effectiveGoogleTargetOptions = $derived(
-    selectedGoogleModel?.kind === 'translate-live'
-      ? GOOGLE_TRANSLATE_ONLY_TARGETS
-      : GOOGLE_TARGET_LANGUAGES,
+  const activeAsrSupportsDirectS2tt = $derived(
+    provider === 'local'
+      ? supportsDirectS2tt
+      : provider === 'google'
+        ? googleSupportsDirectS2tt
+        : false,
   );
-  const effectiveGoogleTargetValue = $derived(
-    selectedGoogleModel?.kind === 'translate-live' && googleTargetLanguage === 'same'
-      ? 'en'
-      : googleTargetLanguage,
+  const isTranslateOnlyAsr = $derived(
+    provider === 'google' && selectedGoogleModel?.kind === 'translate-live',
   );
-
-  const needsHyMt3 = $derived(
-    translatorEngine === 'hy-mt3' &&
-      (provider === 'local'
-        ? !supportsDirectS2tt
-        : provider !== 'google' || (Boolean(selectedGoogleModel) && !googleSupportsDirectS2tt)),
+  const effectiveTranslatorEngine = $derived(
+    resolveEffectiveTranslatorEngine(translatorEngine, {
+      supportsDirectS2tt: activeAsrSupportsDirectS2tt,
+      translateOnly: isTranslateOnlyAsr,
+    }),
+  );
+  const translationOptions = $derived.by<TranslationDropdownOption[]>(() => {
+    const options: TranslationDropdownOption[] = [];
+    if (!isTranslateOnlyAsr) {
+      options.push({
+        id: 'disabled',
+        label: 'Disabled',
+        description: 'Transcribe in the spoken language only.',
+      });
+    }
+    if (activeAsrSupportsDirectS2tt) {
+      options.push(
+        provider === 'local'
+          ? {
+              id: 'asr',
+              label: 'Built-in ASR',
+              description: 'Translate directly with the active ASR model (English output only).',
+              badge: 'Direct · EN',
+              badgeTone: 'live',
+            }
+          : {
+              id: 'asr',
+              label: 'Built-in ASR',
+              description: 'Translate directly inside the selected Gemini model.',
+              badge: 'Direct',
+              badgeTone: 'live',
+            },
+      );
+    }
+    if (!isTranslateOnlyAsr) {
+      options.push({
+        id: 'hy-mt3',
+        label: 'Hy-MT3 (1.8B)',
+        description: 'Local GGUF translator via llama.cpp for any target language.',
+        badge: hyMt3Ready ? 'Ready' : '~1.3 GB',
+        badgeTone: hyMt3Ready ? 'ok' : 'muted',
+      });
+    }
+    return options;
+  });
+  const filteredTranslationOptions = $derived.by(() => {
+    const query = translationModelSearch.trim().toLowerCase();
+    if (!query) return translationOptions;
+    return translationOptions.filter((option) => {
+      const hay = `${option.label} ${option.description} ${option.badge ?? ''}`.toLowerCase();
+      return hay.includes(query);
+    });
+  });
+  const selectedTranslationOption = $derived(
+    translationOptions.find((option) => option.id === effectiveTranslatorEngine) ??
+      translationOptions[0]!,
   );
 
   const usesCloudEndpointing = $derived(provider === 'soniox' || provider === 'elevenlabs');
-  const isGoogleLiveSelected = $derived(
-    provider === 'google' && selectedGoogleModel?.transport === 'live',
+  const supportsLocalEndpointing = $derived(
+    provider === 'local' || (provider === 'google' && selectedGoogleModel?.transport === 'generate'),
   );
-  const pipelineSummary = $derived.by(() => {
-    const diarLabel = diarizationModel === 'nemotron-sortformer' ? 'Nemotron' : 'Diar Off';
-    if (usesCloudEndpointing) return `Cloud endpointing · ${diarLabel}`;
-    if (!enableVadEndpointing) {
-      return `VAD Off · ${diarLabel}`;
-    }
-    const vadLabel = vadModel === 'rms' ? 'RMS' : 'Silero';
-    const epLabel = isGoogleLiveSelected
-      ? 'Server'
-      : endpointMechanism === 'silence-fast'
-        ? 'Fast'
-        : endpointMechanism === 'fixed-window'
-          ? '3s'
-          : 'Balanced';
-    return `${vadLabel} · ${epLabel} · ${diarLabel}`;
-  });
+  const hasAsrModel = $derived(
+    provider === 'local' || (hasActiveCloudKey && (provider !== 'google' || Boolean(selectedGoogleModel))),
+  );
+  const supportsSpokenLanguage = $derived(
+    provider === 'local'
+      ? !isJapaneseOnly
+      : provider !== 'google' || selectedGoogleModel?.transport === 'generate' ||
+        selectedGoogleModel?.kind === 'transcribe-live',
+  );
   const startBlocked = $derived(
     provider !== 'local'
       ? !isCapturingState &&
           (serverHealth !== 'online' ||
             !hasActiveCloudKey ||
             (provider === 'google' && (!selectedGoogleModel || googleModelsLoading)) ||
-            (provider === 'elevenlabs' && savingElevenLabsModel) ||
-            (needsHyMt3 && !hyMt3Ready))
-      : !isCapturingState &&
-          (serverHealth !== 'online' ||
-            !modelSource ||
-            !downloadedSize ||
-            (needsHyMt3 && !hyMt3Ready)),
+            (provider === 'elevenlabs' && savingElevenLabsModel))
+      : !isCapturingState && (serverHealth !== 'online' || !modelSource),
   );
   const displayError = $derived(localError ?? statusState.error);
 
@@ -336,7 +445,12 @@
       return statusState.device === 'metal' ? 'Listening · METAL' : 'Listening · VULKAN';
     }
     if (statusState.status === 'loading' || isDownloading) {
-      if (isDownloading) return 'Downloading';
+      if (
+        isDownloading ||
+        statusState.progressLabel.toLowerCase().startsWith('downloading')
+      ) {
+        return 'Downloading';
+      }
       return statusState.provider !== 'local' ? 'Connecting' : 'Loading';
     }
     if (statusState.status === 'error') return 'Error';
@@ -392,6 +506,7 @@
     files?: LocalFileInfo[];
     hyMt3Bytes?: number;
     hyMt3Ready?: boolean;
+    runners?: RunnerStatus[];
   }) {
     if (data.cacheDir) nativeCacheDir = data.cacheDir;
     if (Array.isArray(data.files)) {
@@ -403,6 +518,16 @@
     }
     hyMt3Bytes = typeof data.hyMt3Bytes === 'number' ? data.hyMt3Bytes : null;
     hyMt3Ready = Boolean(data.hyMt3Ready);
+    if (Array.isArray(data.runners)) {
+      runners = data.runners;
+      const nextBackends: Record<string, RunnerBackend> = { ...selectedRunnerBackends };
+      for (const runner of data.runners) {
+        if (!runner.bundled && !nextBackends[runner.id]) {
+          nextBackends[runner.id] = sanitizeRunnerBackend(runner.activeBackend);
+        }
+      }
+      selectedRunnerBackends = nextBackends;
+    }
   }
 
   function pingServer(url = activeServerUrl, silent = false) {
@@ -415,6 +540,7 @@
       nativeCacheDir = '';
       hyMt3Bytes = null;
       hyMt3Ready = false;
+      runners = [];
     };
     try {
       const ws = new WebSocket(url);
@@ -437,6 +563,7 @@
             files?: LocalFileInfo[];
             hyMt3Bytes?: number;
             hyMt3Ready?: boolean;
+            runners?: RunnerStatus[];
           };
           if (data.type === 'pong') {
             gotPong = true;
@@ -465,8 +592,11 @@
   function switchTab(tab: PopupTab) {
     activeTab = tab;
     modelMenuOpen = false;
+    asrModelSearch = '';
+    translationMenuOpen = false;
+    translationModelSearch = '';
     portSavedMsg = '';
-    if (tab === 'settings' && !savingApiKey && !googleModelsLoading) {
+    if (tab === 'settings' && !apiKeyPending) {
       selectSettingsProvider(provider === 'local' ? settingsProvider : provider);
     }
   }
@@ -479,19 +609,6 @@
     apiKeyError = '';
   }
 
-  function handleSwitchProvider(next: ProviderKind) {
-    if (isBusy || deleting || provider === next) return;
-    provider = next;
-    modelMenuOpen = false;
-    localError = null;
-    chrome.runtime.sendMessage({ type: 'SET_PROVIDER', provider: next }, () => {
-      void chrome.runtime.lastError;
-    });
-    if (next === 'google' && serverHealth === 'online' && hasGeminiApiKey && googleModels.length === 0 && !googleModelsLoading) {
-      void refreshGoogleModels();
-    }
-  }
-
   $effect(() => {
     if (settingsLoaded && provider === 'elevenlabs' && hasActiveCloudKey &&
         serverHealth === 'online' && statusState.elevenLabsModels.length === 0 &&
@@ -500,7 +617,7 @@
     }
   });
 
-  function refreshCloudProvider() {
+  function refreshServerStatus() {
     if (serverHealth === 'online' && hasActiveCloudKey) {
       if (provider === 'google') {
         void refreshGoogleModels();
@@ -528,17 +645,16 @@
     }
   }
 
-  async function selectElevenLabsModel(select: HTMLSelectElement) {
+  async function selectElevenLabsModel(modelId: string) {
     savingElevenLabsModel = true;
     try {
       const result = await chrome.runtime.sendMessage({
         type: 'SET_ELEVENLABS_MODEL',
-        modelId: select.value,
+        modelId,
       });
       if (!result?.ok) throw new Error(result?.error ?? 'Could not save the ElevenLabs model.');
       localError = null;
     } catch (err) {
-      select.value = statusState.elevenLabsModelId;
       localError = err instanceof Error ? err.message : String(err);
     } finally {
       savingElevenLabsModel = false;
@@ -579,8 +695,24 @@
     }
   }
 
+  async function handleTestConnection() {
+    const key = apiKeyInput.trim();
+    if (!settingsLoaded || !key || apiKeyPending || isBusy || deleting) return;
+    testingApiKey = true;
+    apiKeyStatus = '';
+    apiKeyError = '';
+    try {
+      await testCloudConnection(activeServerUrl, settingsProvider, key, statusState.elevenLabsModelId);
+      apiKeyStatus = 'Connection successful';
+    } catch (err) {
+      apiKeyError = err instanceof Error ? err.message : 'Could not test the connection.';
+    } finally {
+      testingApiKey = false;
+    }
+  }
+
   async function updateApiKey(clear = false) {
-    if (savingApiKey || googleModelsLoading || isBusy || deleting) return;
+    if (apiKeyPending || isBusy || deleting) return;
     const key = clear ? '' : apiKeyInput.trim();
     if (!clear && !key) return;
     const selected = settingsProvider;
@@ -618,39 +750,11 @@
     }
   }
 
-  function selectGoogleModel(id: string) {
-    selectedGoogleModelId = id;
-    modelMenuOpen = false;
-    localError = null;
-    chrome.runtime.sendMessage({ type: 'SET_GOOGLE_MODEL', googleModelId: id }, () => {
-      void chrome.runtime.lastError;
-    });
-  }
-
   function handleLanguageChange(lang: string) {
     selectedLanguage = lang;
     chrome.runtime.sendMessage({ type: 'SET_LANGUAGE', language: lang }, () => {
       void chrome.runtime.lastError;
     });
-  }
-
-  function handleTargetLanguageChange(rawTarget: string) {
-    const clean = sanitizeTargetLanguage(rawTarget);
-    targetLanguage = clean;
-    chrome.runtime.sendMessage({ type: 'SET_TARGET_LANGUAGE', targetLanguage: clean }, () => {
-      void chrome.runtime.lastError;
-    });
-  }
-
-  function handleGoogleTargetLanguageChange(rawTarget: string) {
-    const clean = sanitizeGoogleTargetLanguage(rawTarget);
-    googleTargetLanguage = clean;
-    chrome.runtime.sendMessage(
-      { type: 'SET_GOOGLE_TARGET_LANGUAGE', targetLanguage: clean },
-      () => {
-        void chrome.runtime.lastError;
-      },
-    );
   }
 
   function handleTranslatorEngineChange(rawEngine: string) {
@@ -700,100 +804,215 @@
 
   function toggleMenu() {
     if (isBusy || deleting) return;
+    translationMenuOpen = false;
+    translationModelSearch = '';
     modelMenuOpen = !modelMenuOpen;
+    if (!modelMenuOpen) {
+      asrModelSearch = '';
+      return;
+    }
+    if (serverHealth === 'online') {
+      if (hasGeminiApiKey && googleModels.length === 0 && !googleModelsLoading) {
+        void refreshGoogleModels();
+      }
+      if (
+        Boolean(statusState.speechApiKeys.elevenlabs) &&
+        statusState.elevenLabsModels.length === 0 &&
+        !elevenLabsModelsRequested
+      ) {
+        void refreshElevenLabsModels();
+      }
+    }
   }
 
-  function selectModel(id: string) {
-    selectedModelId = id;
-    const nextModel = visibleModels.find((m) => m.id === id) ?? visibleModels[0]!;
-    selectedQuantId = pickVariantForModel(nextModel, selectedQuantId)?.id ?? selectedQuantId;
+  function selectAsrOption(option: AsrDropdownOption) {
+    if (isBusy || deleting) return;
+    if (provider !== option.provider) {
+      provider = option.provider;
+      chrome.runtime.sendMessage({ type: 'SET_PROVIDER', provider: option.provider }, () => {
+        void chrome.runtime.lastError;
+      });
+    }
+    if (option.provider === 'local' && option.modelId) {
+      selectedModelId = option.modelId;
+      const nextModel = visibleModels.find((m) => m.id === option.modelId) ?? visibleModels[0]!;
+      selectedQuantId = pickVariantForModel(nextModel, selectedQuantId)?.id ?? selectedQuantId;
+    } else if (option.provider === 'google') {
+      if (option.modelId) {
+        selectedGoogleModelId = option.modelId;
+        chrome.runtime.sendMessage({ type: 'SET_GOOGLE_MODEL', googleModelId: option.modelId }, () => {
+          void chrome.runtime.lastError;
+        });
+      } else if (serverHealth === 'online' && hasGeminiApiKey && googleModels.length === 0 && !googleModelsLoading) {
+        void refreshGoogleModels();
+      }
+    } else if (option.provider === 'elevenlabs') {
+      if (option.modelId && option.modelId !== statusState.elevenLabsModelId) {
+        void selectElevenLabsModel(option.modelId);
+      } else if (
+        serverHealth === 'online' &&
+        Boolean(statusState.speechApiKeys.elevenlabs) &&
+        statusState.elevenLabsModels.length === 0 &&
+        !elevenLabsModelsRequested
+      ) {
+        void refreshElevenLabsModels();
+      }
+    }
     modelMenuOpen = false;
+    asrModelSearch = '';
     localError = null;
   }
 
-  function saveModelCatalog(
-    nextHidden: string[],
-    nextCustom: CustomModelDefinition[],
-  ) {
-    hiddenModelIds = nextHidden;
-    customModels = nextCustom;
-    const nextVisible = buildVisibleModels(nextHidden, nextCustom, builtinModels);
-    const active = nextVisible.find((m) => m.id === selectedModelId) ?? nextVisible[0]!;
-    selectedModelId = active.id;
-    selectedQuantId = pickVariantForModel(active, selectedQuantId)?.id ?? selectedQuantId;
+  function toggleTranslationMenu() {
+    if (isBusy || isTranslateOnlyAsr) return;
+    modelMenuOpen = false;
+    asrModelSearch = '';
+    translationMenuOpen = !translationMenuOpen;
+    if (!translationMenuOpen) {
+      translationModelSearch = '';
+    }
+  }
 
-    chrome.runtime.sendMessage(
-      {
+  function selectTranslationOption(option: TranslationDropdownOption) {
+    if (isBusy || isTranslateOnlyAsr) return;
+    handleTranslatorEngineChange(option.id);
+    translationMenuOpen = false;
+    translationModelSearch = '';
+    localError = null;
+  }
+
+  async function saveModelCatalog(
+    update: ModelCatalogUpdate,
+    nextModelId = selectedModelId,
+  ) {
+    if (savingCatalog) return false;
+    savingCatalog = true;
+    catalogError = null;
+    try {
+      const result = await chrome.runtime.sendMessage({
         type: 'SET_MODEL_CATALOG',
-        hiddenModelIds: nextHidden,
-        customModels: nextCustom,
-      },
-      () => {
-        void chrome.runtime.lastError;
-      },
-    );
+        update,
+      });
+      if (!result?.ok) throw new Error(result?.error ?? 'Could not save the model list.');
+      hiddenModelIds = result.hiddenModelIds;
+      customModels = result.customModels;
+      const nextVisible = buildVisibleModels(hiddenModelIds, customModels, builtinModels);
+      const active = nextVisible.find((m) => m.id === nextModelId) ?? nextVisible[0]!;
+      selectedModelId = active.id;
+      selectedQuantId = pickVariantForModel(active, selectedQuantId)?.id ?? selectedQuantId;
+      return true;
+    } catch (err) {
+      catalogError = err instanceof Error ? err.message : String(err);
+      return false;
+    } finally {
+      savingCatalog = false;
+    }
   }
 
   function toggleBuiltinVisibility(id: string) {
-    const isHidden = hiddenModelIds.includes(id);
-    if (!isHidden && visibleModels.length <= 1) return;
-    const nextHidden = isHidden
-      ? hiddenModelIds.filter((item) => item !== id)
-      : [...hiddenModelIds, id];
-    catalogError = null;
-    saveModelCatalog(nextHidden, customModels);
+    const visible = hiddenModelIds.includes(id);
+    if (!visible && visibleModels.length <= 1) return;
+    void saveModelCatalog({ action: 'set-builtin-visibility', id, visible });
   }
 
-  function handleAddCustomModel() {
+  function clearModelPreview() {
+    huggingFacePreview = null;
+    modelCheckError = '';
+    catalogError = null;
+  }
+
+  async function handleCheckCustomModel(event: SubmitEvent) {
+    event.preventDefault();
+    const url = customModelUrl.trim();
+    if (!url || checkingModel || isBusy || deleting || savingCatalog) return;
+    clearModelPreview();
+    checkingModel = true;
+    try {
+      const preview = await checkHuggingFaceModel(url);
+      if (url === customModelUrl.trim()) huggingFacePreview = preview;
+    } catch (err) {
+      if (url === customModelUrl.trim()) {
+        modelCheckError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      checkingModel = false;
+    }
+  }
+
+  async function handleAddHuggingFaceModel() {
+    const preview = huggingFacePreview;
+    const id = importedModelId;
+    const variants = [...addableVariants];
+    const firstVariant = variants[0];
+    if (!preview || !id || !firstVariant || importUnavailable || isBusy || deleting) return;
+    const created: CustomModelDefinition = {
+      id,
+      label: preview.label,
+      description: preview.description,
+      repo: preview.repo,
+      filename: firstVariant.filename,
+      variants,
+    };
+    if (await saveModelCatalog({ action: 'add', model: created }, id)) {
+      customModelUrl = '';
+      clearModelPreview();
+    }
+  }
+
+  async function handleAddModelByFilename(event: SubmitEvent) {
+    event.preventDefault();
     const filename = newCustomFilename.trim();
     if (!isValidCustomFilename(filename)) {
       catalogError = 'Enter a valid .bin filename (for example ggml-large-v3-q8_0.bin).';
       return;
     }
-    if (customModels.some((m) => m.filename === filename)) {
-      catalogError = `"${filename}" is already in your custom models.`;
+    if (filenameLabelMap.has(filename)) {
+      catalogError = `"${filename}" is already in your model list.`;
       return;
     }
-    const repo = newCustomRepo.trim();
     const label = newCustomLabel.trim() || filename.replace(/\.bin$/i, '');
     const description = newCustomDesc.trim() || 'Custom GGML model.';
     const created: CustomModelDefinition = {
       id: `custom:${filename}`,
       label,
       description,
-      ...(repo ? { repo } : {}),
+      repo: newCustomRepo.trim() || undefined,
       filename,
     };
 
-    catalogError = null;
-    const nextCustom = [...customModels, created];
-    saveModelCatalog(hiddenModelIds, nextCustom);
-    selectedModelId = created.id;
-    selectedQuantId = 'custom';
-    newCustomLabel = '';
-    newCustomDesc = '';
-    newCustomRepo = '';
-    newCustomFilename = '';
+    if (await saveModelCatalog({ action: 'add', model: created }, created.id)) {
+      newCustomLabel = '';
+      newCustomDesc = '';
+      newCustomRepo = '';
+      newCustomFilename = '';
+    }
   }
 
   function handleRemoveCustomModel(id: string) {
-    catalogError = null;
-    saveModelCatalog(
-      hiddenModelIds,
-      customModels.filter((m) => m.id !== id),
-    );
+    void saveModelCatalog({ action: 'remove', id });
   }
 
   function handleWindowClick(e: MouseEvent) {
-    if (!modelMenuOpen || !dropdownRef) return;
-    if (!dropdownRef.contains(e.target as Node)) {
+    const target = e.target as Node;
+    if (modelMenuOpen && dropdownRef && !dropdownRef.contains(target)) {
       modelMenuOpen = false;
+      asrModelSearch = '';
+    }
+    if (translationMenuOpen && translationDropdownRef && !translationDropdownRef.contains(target)) {
+      translationMenuOpen = false;
+      translationModelSearch = '';
     }
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && modelMenuOpen) {
+    if (e.key !== 'Escape') return;
+    if (modelMenuOpen) {
       modelMenuOpen = false;
+      asrModelSearch = '';
+    }
+    if (translationMenuOpen) {
+      translationMenuOpen = false;
+      translationModelSearch = '';
     }
   }
 
@@ -816,11 +1035,9 @@
       }
       googleModels = res.googleModels ?? [];
       selectedGoogleModelId = res.googleModelId || '';
-      googleTargetLanguage = sanitizeGoogleTargetLanguage(res.googleTargetLanguage);
       translatorEngine = sanitizeTranslatorEngine(res.translatorEngine);
       translatorTargetLanguage = sanitizeTranslatorTargetLanguage(res.translatorTargetLanguage);
       selectedLanguage = res.language || DEFAULT_LANGUAGE;
-      targetLanguage = sanitizeTargetLanguage(res.targetLanguage);
       showFurigana = res.showFurigana !== false;
       diarizationModel = sanitizeDiarizationModel(
         res.diarizationModel,
@@ -859,12 +1076,10 @@
         googleModels = msg.state.googleModels ?? [];
         selectedGoogleModelId = msg.state.googleModelId ?? '';
         selectedLanguage = msg.state.language || DEFAULT_LANGUAGE;
-        googleTargetLanguage = sanitizeGoogleTargetLanguage(msg.state.googleTargetLanguage);
         translatorEngine = sanitizeTranslatorEngine(msg.state.translatorEngine);
         translatorTargetLanguage = sanitizeTranslatorTargetLanguage(
           msg.state.translatorTargetLanguage,
         );
-        targetLanguage = sanitizeTargetLanguage(msg.state.targetLanguage);
         showFurigana = msg.state.showFurigana !== false;
         diarizationModel = sanitizeDiarizationModel(
           msg.state.diarizationModel,
@@ -882,6 +1097,8 @@
         }
         if (
           (prevStatus !== 'listening' && msg.state.status === 'listening') ||
+          (prevStatus === 'loading' &&
+            (msg.state.status === 'idle' || msg.state.status === 'error')) ||
           (prevDownloading !== null && msg.state.downloadingFilename === null)
         ) {
           pingServer(msg.state.serverUrl || activeServerUrl, true);
@@ -891,30 +1108,6 @@
     chrome.runtime.onMessage.addListener(onMessage);
     return () => chrome.runtime.onMessage.removeListener(onMessage);
   });
-
-  function handleDownload() {
-    if (isBusy || deleting) return;
-    const src = modelSource;
-    if (!src) {
-      localError = 'Select an available quantization first.';
-      return;
-    }
-    localError = null;
-    chrome.runtime.sendMessage(
-      {
-        type: 'DOWNLOAD_MODEL',
-        source: src,
-        serverUrl: activeServerUrl,
-      },
-      (res: ExtensionState | undefined) => {
-        if (chrome.runtime.lastError) {
-          localError = chrome.runtime.lastError.message ?? 'Failed to start download';
-          return;
-        }
-        if (res) statusState = res;
-      },
-    );
-  }
 
   function handleCancelDownload() {
     localError = null;
@@ -945,6 +1138,7 @@
           files?: LocalFileInfo[];
           hyMt3Bytes?: number;
           hyMt3Ready?: boolean;
+          runners?: RunnerStatus[];
         };
         if (data.type === 'models') {
           applyModelsPayload(data);
@@ -965,24 +1159,6 @@
     };
   }
 
-  function handleDownloadTranslator() {
-    if (isBusy || deleting) return;
-    localError = null;
-    chrome.runtime.sendMessage(
-      {
-        type: 'DOWNLOAD_TRANSLATOR',
-        serverUrl: activeServerUrl,
-      },
-      (res: ExtensionState | undefined) => {
-        if (chrome.runtime.lastError) {
-          localError = chrome.runtime.lastError.message ?? 'Failed to start Hy-MT3 download';
-          return;
-        }
-        if (res) statusState = res;
-      },
-    );
-  }
-
   function handleDeleteTranslator() {
     if (isBusy || deleting) return;
     localError = null;
@@ -1001,6 +1177,7 @@
           files?: LocalFileInfo[];
           hyMt3Bytes?: number;
           hyMt3Ready?: boolean;
+          runners?: RunnerStatus[];
         };
         if (data.type === 'models') {
           applyModelsPayload(data);
@@ -1017,6 +1194,66 @@
     };
     ws.onerror = () => {
       localError = 'Server offline — could not delete Hy-MT3.';
+      deletingFilename = null;
+    };
+  }
+
+  function handleInstallRunner(runner: RunnerStatus) {
+    if (isBusy || deleting) return;
+    localError = null;
+    const backend = selectedRunnerBackends[runner.id] ?? 'auto';
+    chrome.runtime.sendMessage(
+      {
+        type: 'INSTALL_RUNNER',
+        runner: runner.id,
+        backend,
+        serverUrl: activeServerUrl,
+      },
+      (res: ExtensionState | undefined) => {
+        if (chrome.runtime.lastError) {
+          localError = chrome.runtime.lastError.message ?? `Failed to start ${runner.label} install`;
+          return;
+        }
+        if (res) statusState = res;
+      },
+    );
+  }
+
+  function handleDeleteRunner(runner: RunnerStatus) {
+    if (isBusy || deleting) return;
+    localError = null;
+    deletingFilename = `runner:${runner.id}`;
+
+    const ws = new WebSocket(activeServerUrl);
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'deleteRunner', runner: runner.id }));
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(String(ev.data)) as {
+          type?: string;
+          error?: string;
+          cacheDir?: string;
+          files?: LocalFileInfo[];
+          hyMt3Bytes?: number;
+          hyMt3Ready?: boolean;
+          runners?: RunnerStatus[];
+        };
+        if (data.type === 'models') {
+          applyModelsPayload(data);
+          deletingFilename = null;
+          ws.close();
+        } else if (data.type === 'error') {
+          localError = data.error ?? 'Delete failed';
+          deletingFilename = null;
+          ws.close();
+        }
+      } catch {
+        // Ignore parse failures
+      }
+    };
+    ws.onerror = () => {
+      localError = `Server offline — could not delete ${runner.label}.`;
       deletingFilename = null;
     };
   }
@@ -1039,18 +1276,12 @@
         localError = 'No Gemini model selected. Click Refresh or check your API key.';
         return;
       }
-      if (needsHyMt3 && !hyMt3Ready) {
-        localError = 'Hy-MT3 is not downloaded yet. Click Download first before starting subtitles.';
-        return;
-      }
 
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab?.id || (tab.url && /^(chrome|chrome-extension|edge|about):/i.test(tab.url))) {
         localError = 'Open a standard webpage (e.g. YouTube or Twitch) before starting.';
         return;
       }
-
-      const directTranslation = Boolean(googleModel && googleSupportsDirectS2tt);
 
       chrome.runtime.sendMessage(
         {
@@ -1061,8 +1292,9 @@
           quantId: '',
           googleModel,
           language: selectedLanguage,
-          googleTargetLanguage: directTranslation ? effectiveGoogleTargetValue : undefined,
-          translatorEngine: directTranslation ? 'disabled' : translatorEngine,
+          googleTargetLanguage:
+            effectiveTranslatorEngine === 'asr' ? translatorTargetLanguage : 'same',
+          translatorEngine: effectiveTranslatorEngine,
           translatorTargetLanguage,
           enableVadEndpointing,
           vadModel,
@@ -1090,15 +1322,6 @@
       localError = 'Select an available quantization before starting.';
       return;
     }
-    if (!downloadedSize) {
-      localError =
-        'This model is not downloaded yet. Click Download first before starting subtitles.';
-      return;
-    }
-    if (needsHyMt3 && !hyMt3Ready) {
-      localError = 'Hy-MT3 is not downloaded yet. Click Download first before starting subtitles.';
-      return;
-    }
 
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id || (tab.url && /^(chrome|chrome-extension|edge|about):/i.test(tab.url))) {
@@ -1107,8 +1330,6 @@
     }
 
     const effectiveLanguage = isJapaneseOnly ? 'ja' : selectedLanguage;
-    const effectiveTarget: TargetLanguage = supportsDirectS2tt ? targetLanguage : 'same';
-    const effectiveTranslator = supportsDirectS2tt ? 'disabled' : translatorEngine;
 
     chrome.runtime.sendMessage(
       {
@@ -1119,8 +1340,8 @@
         quantId: activeVariant.id,
         source: { ...modelSource, supportsDirectS2tt },
         language: effectiveLanguage,
-        targetLanguage: effectiveTarget,
-        translatorEngine: effectiveTranslator,
+        targetLanguage: effectiveTranslatorEngine === 'asr' ? 'en' : 'same',
+        translatorEngine: effectiveTranslatorEngine,
         translatorTargetLanguage,
         enableVadEndpointing,
         vadModel,
@@ -1146,17 +1367,11 @@
     });
   }
 
-  function handleToggleVadEndpointing(enabled: boolean) {
-    enableVadEndpointing = enabled;
-    chrome.runtime.sendMessage({ type: 'SET_VAD_ENDPOINTING', enabled }, () => {
-      void chrome.runtime.lastError;
-    });
-  }
-
-  function handleVadModelChange(raw: string) {
-    const clean = sanitizeVadModel(raw);
-    vadModel = clean;
-    chrome.runtime.sendMessage({ type: 'SET_VAD_MODEL', vadModel: clean }, () => {
+  function handleSpeechDetectionChange(raw: string) {
+    const model = raw === 'disabled' ? 'disabled' : sanitizeVadModel(raw);
+    enableVadEndpointing = model !== 'disabled';
+    if (model !== 'disabled') vadModel = model;
+    chrome.runtime.sendMessage({ type: 'SET_SPEECH_DETECTION', model }, () => {
       void chrome.runtime.lastError;
     });
   }
@@ -1195,6 +1410,14 @@
     updateStyle(DEFAULT_SUBTITLE_STYLE);
   }
 
+  function commitStyleInt(key: 'maxLines' | 'lineExpireSec', input: HTMLInputElement) {
+    const parsed = Number.parseInt(input.value.trim(), 10);
+    if (Number.isFinite(parsed)) {
+      updateStyle({ [key]: parsed });
+    }
+    input.value = String(subtitleStyle[key]);
+  }
+
   function handleStop() {
     localError = null;
     chrome.runtime.sendMessage({ type: 'STOP_CAPTURE' }, (res: ExtensionState | undefined) => {
@@ -1215,6 +1438,32 @@
       {statusBadge}
     </span>
   </header>
+
+  <div class="server-row">
+    <span
+      class="server-pill"
+      data-health={serverHealth === 'online' && cloudModelsLoading ? 'checking' : serverHealth}
+    >
+      <span class="server-dot" aria-hidden="true"></span>
+      {#if serverHealth === 'checking'}
+        Checking...
+      {:else if serverHealth === 'offline'}
+        Offline
+      {:else if cloudModelsLoading}
+        Loading models...
+      {:else}
+        {provider === 'local' ? 'Online' : 'Server online'}
+      {/if}
+    </span>
+    <button
+      type="button"
+      class="secondary-btn"
+      onclick={refreshServerStatus}
+      disabled={isBusy || cloudModelsLoading || (provider === 'elevenlabs' && savingElevenLabsModel)}
+    >
+      Refresh
+    </button>
+  </div>
 
   <div class="tab-bar" role="tablist" aria-label="Popup sections">
     <button
@@ -1250,94 +1499,97 @@
   </div>
 
   {#if activeTab === 'model'}
-    <label class="field">
-      <span>Transcription Provider</span>
-      <select
-        value={provider}
-        disabled={!settingsLoaded || isBusy || deleting}
-        onchange={(e) => handleSwitchProvider(sanitizeProvider(e.currentTarget.value))}
-      >
-        <option value="local">Local Whisper</option>
-        {#each CLOUD_PROVIDERS as option (option.id)}
-          <option value={option.id}>{option.label}</option>
-        {/each}
-      </select>
-    </label>
+    <div class="field" bind:this={dropdownRef}>
+      <span>ASR Model</span>
+      <div class="dropdown">
+        <button
+          type="button"
+          class="dropdown-trigger"
+          aria-label={`ASR Model: ${selectedAsrOption.label}`}
+          aria-expanded={modelMenuOpen}
+          disabled={!settingsLoaded || isBusy || deleting}
+          onclick={toggleMenu}
+        >
+          <span class="trigger-label">{selectedAsrOption.label}</span>
+          <span class="trigger-meta">
+            {#if provider !== 'local' && activeCloudProvider}
+              <span class="pill-size">{activeCloudProvider.label}</span>
+            {/if}
+            {#if selectedAsrOption.badge}
+              <span
+                class={selectedAsrOption.badgeTone === 'ok'
+                  ? 'pill-ok'
+                  : selectedAsrOption.badgeTone === 'live'
+                    ? 'pill-live'
+                    : 'pill-size'}
+              >
+                {selectedAsrOption.badge}
+              </span>
+            {/if}
+            <span class="caret">{modelMenuOpen ? '▲' : '▼'}</span>
+          </span>
+        </button>
+
+        {#if modelMenuOpen}
+          <div class="dropdown-menu" role="listbox">
+            <div class="dropdown-search">
+              <input
+                type="text"
+                bind:value={asrModelSearch}
+                placeholder="Search models or providers..."
+                aria-label="Search ASR models"
+              />
+            </div>
+            <div class="option-list">
+              {#if filteredAsrModelGroups.length === 0}
+                <div class="option-empty">No matching models.</div>
+              {:else}
+                {#each filteredAsrModelGroups as group (group.provider)}
+                  <div class="dropdown-group-label" role="presentation">{group.label}</div>
+                  {#each group.options as option (option.key)}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={activeAsrOptionKey === option.key}
+                      class="option-row"
+                      data-selected={activeAsrOptionKey === option.key}
+                      onclick={() => selectAsrOption(option)}
+                    >
+                      <div class="opt-main">
+                        <span class="opt-name">{option.label}</span>
+                        <span class="opt-right">
+                          {#if option.badge}
+                            <span
+                              class={option.badgeTone === 'ok'
+                                ? 'pill-ok'
+                                : option.badgeTone === 'live'
+                                  ? 'pill-live'
+                                  : 'pill-size'}
+                            >
+                              {option.badge}
+                            </span>
+                          {/if}
+                        </span>
+                      </div>
+                      <div class="opt-desc">
+                        {#if option.code}
+                          <code>{option.code}</code>{option.description ? ` — ${option.description}` : ''}
+                        {:else}
+                          {option.description}
+                        {/if}
+                      </div>
+                    </button>
+                  {/each}
+                {/each}
+              {/if}
+            </div>
+          </div>
+        {/if}
+      </div>
+    </div>
 
     {#if provider === 'local'}
-      <div class="server-row">
-        <span class="server-pill" data-health={serverHealth}>
-          <span class="server-dot" aria-hidden="true"></span>
-          {#if serverHealth === 'online'}
-            Online
-          {:else if serverHealth === 'checking'}
-            Checking...
-          {:else}
-            Offline
-          {/if}
-        </span>
-        <button class="secondary-btn" onclick={() => pingServer()} disabled={isBusy}>
-          Refresh
-        </button>
-      </div>
-
-      <div class="field" bind:this={dropdownRef}>
-        <span>Model</span>
-        <div class="dropdown">
-          <button
-            type="button"
-            class="dropdown-trigger"
-            aria-expanded={modelMenuOpen}
-            disabled={isBusy || deleting}
-            onclick={toggleMenu}
-          >
-            <span class="trigger-label">{selectedModel.label}</span>
-            <span class="trigger-meta">
-              {#if downloadedSize}
-                <span class="pill-ok">Downloaded</span>
-              {:else if activeVariant}
-                <span class="pill-size">{activeVariant.sizeLabel}</span>
-              {/if}
-              <span class="caret">{modelMenuOpen ? '▲' : '▼'}</span>
-            </span>
-          </button>
-
-          {#if modelMenuOpen}
-            <div class="dropdown-menu" role="listbox">
-              <div class="option-list">
-                {#each visibleModels as model (model.id)}
-                  {@const anySaved = model.variants.some((v) => Boolean(nativeFiles[v.filename]))}
-                  {@const defaultOpt = pickVariantForModel(model)}
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={selectedModel.id === model.id}
-                    class="option-row"
-                    data-selected={selectedModel.id === model.id}
-                    onclick={() => selectModel(model.id)}
-                  >
-                    <div class="opt-main">
-                      <span class="opt-name">{model.label}</span>
-                      <span class="opt-right">
-                        {#if anySaved}
-                          <span class="pill-ok">Downloaded</span>
-                        {:else if model.isCustom}
-                          <span class="pill-size">Custom</span>
-                        {:else if defaultOpt}
-                          <span class="pill-size">{defaultOpt.sizeLabel}</span>
-                        {/if}
-                      </span>
-                    </div>
-                    <div class="opt-desc">{model.description}</div>
-                  </button>
-                {/each}
-              </div>
-            </div>
-          {/if}
-        </div>
-      </div>
-
-      {#if activeVariant && !selectedModel.isCustom}
+      {#if activeVariant && activeVariant.id !== 'custom'}
         <div class="quant-field">
           <div class="quant-head">
             <span>Quantization</span>
@@ -1345,7 +1597,18 @@
               {activeVariant.label} · {downloadedSize ? formatBytes(downloadedSize) : activeVariant.sizeLabel}
             </span>
           </div>
-          {#if selectedModel.variants.length > 1}
+          {#if selectedModel.variants.length > 1 && selectedModel.isCustom}
+            <select
+              aria-label="Quantization"
+              value={activeVariant.id}
+              disabled={isBusy || deleting}
+              onchange={(e) => (selectedQuantId = e.currentTarget.value)}
+            >
+              {#each selectedModel.variants as variant (variant.id)}
+                <option value={variant.id}>{variant.filename} · {variant.sizeLabel}</option>
+              {/each}
+            </select>
+          {:else if selectedModel.variants.length > 1}
             <input
               type="range"
               aria-label="Quantization"
@@ -1379,7 +1642,7 @@
 
       <div class="cache-row">
         {#if serverHealth !== 'online'}
-          <span class="hint">Start native server to download or manage models</span>
+          <span class="hint">Start native server to manage models</span>
         {:else if downloadedSize}
           <span class="hint">On disk · {formatBytes(downloadedSize)}</span>
           <button
@@ -1391,131 +1654,11 @@
           </button>
         {:else if activeVariant}
           <span class="hint">
-            Not downloaded{!selectedModel.isCustom ? ` (${activeVariant.sizeLabel})` : ''}
+            Auto-downloads on start{activeVariant.id !== 'custom' ? ` (${activeVariant.sizeLabel})` : ''}
           </span>
-          <button
-            class="secondary-btn"
-            disabled={isBusy || deleting || !modelSource}
-            onclick={handleDownload}
-          >
-            Download
-          </button>
         {/if}
       </div>
-
-      <label class="field">
-        <span>Spoken Language</span>
-        <select
-          value={isJapaneseOnly ? 'ja' : selectedLanguage}
-          onchange={(e) => handleLanguageChange(e.currentTarget.value)}
-          disabled={isBusy || isJapaneseOnly}
-        >
-          {#each LANGUAGES as lang (lang.code)}
-            <option value={lang.code}>{lang.label}</option>
-          {/each}
-        </select>
-        {#if isJapaneseOnly}
-          <small class="hint">Japanese-only model</small>
-        {/if}
-      </label>
-
-      {#if supportsDirectS2tt}
-        <label class="field">
-          <span>Target Language</span>
-          <select
-            value={targetLanguage}
-            onchange={(e) => handleTargetLanguageChange(e.currentTarget.value)}
-            disabled={isBusy}
-          >
-            {#each TARGET_LANGUAGES as target (target.code)}
-              <option value={target.code}>{target.label}</option>
-            {/each}
-          </select>
-        </label>
-      {:else}
-        <label class="field">
-          <span>Translation</span>
-          <select
-            value={translatorEngine}
-            onchange={(e) => handleTranslatorEngineChange(e.currentTarget.value)}
-            disabled={isBusy}
-          >
-            <option value="disabled">Disabled (Transcribe only)</option>
-            <option value="hy-mt3">Hy-MT3 (1.8B Local)</option>
-          </select>
-        </label>
-
-        {#if translatorEngine === 'hy-mt3'}
-          <label class="field">
-            <span>Target Language</span>
-            <select
-              value={translatorTargetLanguage}
-              onchange={(e) => handleTranslatorTargetLanguageChange(e.currentTarget.value)}
-              disabled={isBusy}
-            >
-              {#each GOOGLE_TRANSLATE_ONLY_TARGETS as target (target.code)}
-                <option value={target.code}>{target.label}</option>
-              {/each}
-            </select>
-          </label>
-          <div class="cache-row">
-            {#if serverHealth !== 'online'}
-              <span class="hint">Start native server to download Hy-MT3</span>
-            {:else if hyMt3Ready && hyMt3Bytes !== null}
-              <span class="hint">On disk · {formatBytes(hyMt3Bytes)}</span>
-              <button
-                type="button"
-                class="secondary-btn danger"
-                disabled={isBusy || deleting}
-                onclick={handleDeleteTranslator}
-              >
-                {deletingFilename === 'hy-mt3-1.8b.gguf' ? 'Deleting...' : 'Delete'}
-              </button>
-            {:else}
-              <span class="hint">
-                {hyMt3Bytes !== null ? 'Runtime missing (~40 MB)' : 'Not downloaded (~1.3 GB)'}
-              </span>
-              <button
-                type="button"
-                class="secondary-btn"
-                disabled={isBusy || deleting}
-                onclick={handleDownloadTranslator}
-              >
-                Download
-              </button>
-            {/if}
-          </div>
-        {/if}
-      {/if}
     {:else}
-      <div class="server-row">
-        <span
-          class="server-pill"
-          data-health={serverHealth === 'online' && cloudModelsLoading
-            ? 'checking'
-            : serverHealth}
-        >
-          <span class="server-dot" aria-hidden="true"></span>
-          {#if serverHealth === 'checking'}
-            Checking...
-          {:else if serverHealth === 'offline'}
-            Offline
-          {:else if cloudModelsLoading}
-            Loading models...
-          {:else}
-            Server online
-          {/if}
-        </span>
-        <button
-          type="button"
-          class="secondary-btn"
-          onclick={refreshCloudProvider}
-          disabled={isBusy || cloudModelsLoading || (provider === 'elevenlabs' && savingElevenLabsModel)}
-        >
-          Refresh
-        </button>
-      </div>
-
       {#if serverHealth !== 'online'}
         <span class="hint">Start the native server to use {activeCloudProvider?.label}.</span>
       {/if}
@@ -1537,259 +1680,203 @@
             Open Settings
           </button>
         </div>
-      {:else}
-        {#if provider === 'google'}
-          <div class="field" bind:this={dropdownRef}>
-            <span>Gemini Model</span>
-            <div class="dropdown">
-              <button
-                type="button"
-                class="dropdown-trigger"
-                aria-expanded={modelMenuOpen}
-                disabled={isBusy || deleting || googleModels.length === 0}
-                onclick={toggleMenu}
-              >
-                <span class="trigger-label">
-                  {selectedGoogleModel?.displayName ?? 'No models loaded'}
-                </span>
-                <span class="trigger-meta">
-                  {#if selectedGoogleModel}
-                    <span
-                      class={selectedGoogleModel.transport === 'live' ? 'pill-live' : 'pill-size'}
-                    >
-                      {getGoogleModelBadge(selectedGoogleModel.kind)}
-                    </span>
-                  {/if}
-                  <span class="caret">{modelMenuOpen ? '▲' : '▼'}</span>
-                </span>
-              </button>
-
-              {#if modelMenuOpen}
-                <div class="dropdown-menu" role="listbox">
-                  {#if googleModels.length > 6}
-                    <div class="dropdown-search">
-                      <input
-                        type="text"
-                        bind:value={googleModelSearch}
-                        placeholder="Filter models..."
-                      />
-                    </div>
-                  {/if}
-                  <div class="option-list">
-                    {#each filteredGoogleModels as model (model.id)}
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={selectedGoogleModel?.id === model.id}
-                        class="option-row"
-                        data-selected={selectedGoogleModel?.id === model.id}
-                        onclick={() => selectGoogleModel(model.id)}
-                      >
-                        <div class="opt-main">
-                          <span class="opt-name">{model.displayName}</span>
-                          <span class="opt-right">
-                            <span class={model.transport === 'live' ? 'pill-live' : 'pill-size'}>
-                              {getGoogleModelBadge(model.kind)}
-                            </span>
-                          </span>
-                        </div>
-                        <div class="opt-desc">
-                          <code>{model.id}</code>{model.description ? ` — ${model.description}` : ''}
-                        </div>
-                      </button>
-                    {/each}
-                  </div>
-                </div>
-              {/if}
-            </div>
-          </div>
-
-          {#if googleModelsError}
-            <small class="port-error">{googleModelsError}</small>
-          {/if}
-        {:else if provider === 'elevenlabs'}
-          <label class="field">
-            <span>ElevenLabs Model</span>
-            <select
-              value={statusState.elevenLabsModelId}
-              disabled={isBusy || deleting || savingElevenLabsModel || elevenLabsModelsLoading ||
-                statusState.elevenLabsModels.length === 0}
-              onchange={(e) => selectElevenLabsModel(e.currentTarget)}
-            >
-              {#if statusState.elevenLabsModels.length === 0}
-                <option value="">Provider default</option>
-              {:else}
-                {#each statusState.elevenLabsModels as model (model.id)}
-                  <option value={model.id}>{model.displayName}</option>
-                {/each}
-              {/if}
-            </select>
-          </label>
-          {#if elevenLabsModelsError}
-            <small class="port-error" role="status">{elevenLabsModelsError}</small>
-          {/if}
-        {/if}
-
-        <label class="field">
-          <span>Spoken Language</span>
-          <select
-            value={selectedLanguage}
-            onchange={(e) => handleLanguageChange(e.currentTarget.value)}
-            disabled={isBusy}
-          >
-            {#each LANGUAGES as lang (lang.code)}
-              <option value={lang.code}>{lang.label}</option>
-            {/each}
-          </select>
-        </label>
-
-        {#if provider !== 'google' || selectedGoogleModel}
-          {#if provider === 'google' && googleSupportsDirectS2tt}
-            <label class="field">
-              <span>Target Language</span>
-              <select
-                value={effectiveGoogleTargetValue}
-                onchange={(e) => handleGoogleTargetLanguageChange(e.currentTarget.value)}
-                disabled={isBusy}
-              >
-                {#each effectiveGoogleTargetOptions as target (target.code)}
-                  <option value={target.code}>{target.label}</option>
-                {/each}
-              </select>
-            </label>
-          {:else}
-            <label class="field">
-              <span>Translation</span>
-              <select
-                value={translatorEngine}
-                onchange={(e) => handleTranslatorEngineChange(e.currentTarget.value)}
-                disabled={isBusy}
-              >
-                <option value="disabled">Disabled (Transcribe only)</option>
-                <option value="hy-mt3">Hy-MT3 (1.8B Local)</option>
-              </select>
-            </label>
-
-            {#if translatorEngine === 'hy-mt3'}
-              <label class="field">
-                <span>Target Language</span>
-                <select
-                  value={translatorTargetLanguage}
-                  onchange={(e) => handleTranslatorTargetLanguageChange(e.currentTarget.value)}
-                  disabled={isBusy}
-                >
-                  {#each GOOGLE_TRANSLATE_ONLY_TARGETS as target (target.code)}
-                    <option value={target.code}>{target.label}</option>
-                  {/each}
-                </select>
-              </label>
-              <div class="cache-row">
-                {#if serverHealth !== 'online'}
-                  <span class="hint">Start native server to download Hy-MT3</span>
-                {:else if hyMt3Ready && hyMt3Bytes !== null}
-                  <span class="hint">On disk · {formatBytes(hyMt3Bytes)}</span>
-                  <button
-                    type="button"
-                    class="secondary-btn danger"
-                    disabled={isBusy || deleting}
-                    onclick={handleDeleteTranslator}
-                  >
-                    {deletingFilename === 'hy-mt3-1.8b.gguf' ? 'Deleting...' : 'Delete'}
-                  </button>
-                {:else}
-                  <span class="hint">
-                    {hyMt3Bytes !== null ? 'Runtime missing (~40 MB)' : 'Not downloaded (~1.3 GB)'}
-                  </span>
-                  <button
-                    type="button"
-                    class="secondary-btn"
-                    disabled={isBusy || deleting}
-                    onclick={handleDownloadTranslator}
-                  >
-                    Download
-                  </button>
-                {/if}
-              </div>
-            {/if}
-          {/if}
-        {/if}
+      {:else if provider === 'google' && googleModelsError}
+        <small class="port-error">{googleModelsError}</small>
+      {:else if provider === 'elevenlabs' && elevenLabsModelsError}
+        <small class="port-error" role="status">{elevenLabsModelsError}</small>
       {/if}
     {/if}
 
-    <CollapsibleCard
-      title="Pipeline"
-      meta={pipelineSummary}
-      bind:open={openSections.pipeline}
-    >
-      {#if usesCloudEndpointing}
-        <small class="hint">{activeCloudProvider?.label} detects speech boundaries.</small>
-      {:else}
-        <label class="toggle-row">
-          <span>Use VAD &amp; Endpointing</span>
-          <input
-            type="checkbox"
-            checked={enableVadEndpointing}
-            disabled={isBusy || deleting}
-            onchange={(e) => handleToggleVadEndpointing(e.currentTarget.checked)}
-          />
-        </label>
-        <small class="hint">
-          {#if enableVadEndpointing}
-            {isGoogleLiveSelected
-              ? 'Streams audio only while speech is detected (with hangover).'
-              : 'Detects speech boundaries before dispatching chunks.'}
-          {:else}
-            {isGoogleLiveSelected
-              ? 'Streams raw 16 kHz audio continuously to Gemini Live.'
-              : 'Sends continuous 3s windows without silence gating.'}
-          {/if}
-        </small>
-
-        {#if enableVadEndpointing}
-          <label class="field">
-            <span>VAD Model</span>
-            <select
-              value={vadModel}
-              onchange={(e) => handleVadModelChange(e.currentTarget.value)}
-              disabled={isBusy}
-            >
-              {#each VAD_MODELS as item (item.id)}
-                <option value={item.id}>{item.label}</option>
-              {/each}
-            </select>
-          </label>
-
-          <label class="field">
-            <span>Endpoint Detection</span>
-            <select
-              value={endpointMechanism}
-              onchange={(e) => handleEndpointMechanismChange(e.currentTarget.value)}
-              disabled={isBusy || isGoogleLiveSelected}
-            >
-              {#each ENDPOINT_MECHANISMS as item (item.id)}
-                <option value={item.id}>{item.label}</option>
-              {/each}
-            </select>
-            {#if isGoogleLiveSelected}
-              <small class="hint">Live models use server-side turn endpointing.</small>
-            {/if}
-          </label>
-        {/if}
-      {/if}
-
+    {#if !usesCloudEndpointing}
       <label class="field">
-        <span>Diarization Model</span>
+        <span>Speech Detection</span>
         <select
-          value={diarizationModel}
-          onchange={(e) => handleDiarizationModelChange(e.currentTarget.value)}
-          disabled={deleting || isDownloading || (usesCloudEndpointing && statusState.status === 'loading')}
+          value={enableVadEndpointing ? vadModel : 'disabled'}
+          onchange={(e) => handleSpeechDetectionChange(e.currentTarget.value)}
+          disabled={!settingsLoaded || isBusy || deleting}
         >
-          {#each DIARIZATION_MODELS as item (item.id)}
+          <option value="disabled">Disabled</option>
+          {#each VAD_MODELS as item (item.id)}
             <option value={item.id}>{item.label}</option>
           {/each}
         </select>
       </label>
-    </CollapsibleCard>
+    {/if}
+
+    {#if enableVadEndpointing && supportsLocalEndpointing}
+      <label class="field">
+        <span>Endpoint Detection</span>
+        <select
+          value={endpointMechanism}
+          onchange={(e) => handleEndpointMechanismChange(e.currentTarget.value)}
+          disabled={!settingsLoaded || isBusy || deleting}
+        >
+          {#each ENDPOINT_MECHANISMS as item (item.id)}
+            <option value={item.id}>{item.label}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
+
+    {#if hasAsrModel && supportsSpokenLanguage}
+      <label class="field">
+        <span>Spoken Language</span>
+        <select
+          value={selectedLanguage}
+          onchange={(e) => handleLanguageChange(e.currentTarget.value)}
+          disabled={isBusy}
+        >
+          {#each LANGUAGES as lang (lang.code)}
+            <option value={lang.code}>{lang.label}</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
+
+    <label class="field">
+      <span>Diarization Model</span>
+      <select
+        value={diarizationModel}
+        onchange={(e) => handleDiarizationModelChange(e.currentTarget.value)}
+        disabled={deleting || isDownloading || (usesCloudEndpointing && statusState.status === 'loading')}
+      >
+        {#each DIARIZATION_MODELS as item (item.id)}
+          <option value={item.id}>{item.label}</option>
+        {/each}
+      </select>
+    </label>
+
+    {#if hasAsrModel}
+      <div class="field" bind:this={translationDropdownRef}>
+        <span>Translation Model</span>
+        <div class="dropdown">
+          <button
+            type="button"
+            class="dropdown-trigger"
+            aria-label={`Translation Model: ${selectedTranslationOption.label}`}
+            aria-expanded={translationMenuOpen}
+            disabled={isBusy || isTranslateOnlyAsr}
+            onclick={toggleTranslationMenu}
+          >
+            <span class="trigger-label">{selectedTranslationOption.label}</span>
+            <span class="trigger-meta">
+              {#if selectedTranslationOption.badge}
+                <span
+                  class={selectedTranslationOption.badgeTone === 'ok'
+                    ? 'pill-ok'
+                    : selectedTranslationOption.badgeTone === 'live'
+                      ? 'pill-live'
+                      : 'pill-size'}
+                >
+                  {selectedTranslationOption.badge}
+                </span>
+              {/if}
+              <span class="caret">{translationMenuOpen ? '▲' : '▼'}</span>
+            </span>
+          </button>
+
+          {#if translationMenuOpen}
+            <div class="dropdown-menu" role="listbox">
+              <div class="dropdown-search">
+                <input
+                  type="text"
+                  bind:value={translationModelSearch}
+                  placeholder="Search translation models..."
+                  aria-label="Search translation models"
+                />
+              </div>
+              <div class="option-list">
+                {#if filteredTranslationOptions.length === 0}
+                  <div class="option-empty">No matching translation models.</div>
+                {:else}
+                  {#each filteredTranslationOptions as option (option.id)}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={effectiveTranslatorEngine === option.id}
+                      class="option-row"
+                      data-selected={effectiveTranslatorEngine === option.id}
+                      onclick={() => selectTranslationOption(option)}
+                    >
+                      <div class="opt-main">
+                        <span class="opt-name">{option.label}</span>
+                        <span class="opt-right">
+                          {#if option.badge}
+                            <span
+                              class={option.badgeTone === 'ok'
+                                ? 'pill-ok'
+                                : option.badgeTone === 'live'
+                                  ? 'pill-live'
+                                  : 'pill-size'}
+                            >
+                              {option.badge}
+                            </span>
+                          {/if}
+                        </span>
+                      </div>
+                      <div class="opt-desc">{option.description}</div>
+                    </button>
+                  {/each}
+                {/if}
+              </div>
+            </div>
+          {/if}
+        </div>
+      </div>
+
+      {#if effectiveTranslatorEngine === 'asr'}
+        <label class="field">
+          <span>Target Language</span>
+          {#if provider === 'local'}
+            <select value="en" disabled>
+              <option value="en">English</option>
+            </select>
+          {:else}
+            <select
+              value={translatorTargetLanguage}
+              onchange={(e) => handleTranslatorTargetLanguageChange(e.currentTarget.value)}
+              disabled={isBusy}
+            >
+              {#each GOOGLE_TRANSLATE_ONLY_TARGETS as target (target.code)}
+                <option value={target.code}>{target.label}</option>
+              {/each}
+            </select>
+          {/if}
+        </label>
+      {:else if effectiveTranslatorEngine === 'hy-mt3'}
+        <label class="field">
+          <span>Target Language</span>
+          <select
+            value={translatorTargetLanguage}
+            onchange={(e) => handleTranslatorTargetLanguageChange(e.currentTarget.value)}
+            disabled={isBusy}
+          >
+            {#each GOOGLE_TRANSLATE_ONLY_TARGETS as target (target.code)}
+              <option value={target.code}>{target.label}</option>
+            {/each}
+          </select>
+        </label>
+        <div class="cache-row">
+          {#if serverHealth !== 'online'}
+            <span class="hint">Start native server to manage Hy-MT3</span>
+          {:else if hyMt3Ready && hyMt3Bytes !== null}
+            <span class="hint">On disk · {formatBytes(hyMt3Bytes)}</span>
+            <button
+              type="button"
+              class="secondary-btn danger"
+              disabled={isBusy || deleting}
+              onclick={handleDeleteTranslator}
+            >
+              {deletingFilename === 'hy-mt3-1.8b.gguf' ? 'Deleting...' : 'Delete'}
+            </button>
+          {:else}
+            <span class="hint">
+              {hyMt3Bytes !== null ? 'Runtime auto-downloads on start (~40 MB)' : 'Auto-downloads on start (~1.3 GB)'}
+            </span>
+          {/if}
+        </div>
+      {/if}
+    {/if}
   {:else if activeTab === 'display'}
     <CollapsibleCard title="Features" bind:open={openSections.features}>
       <label class="toggle-row">
@@ -1850,6 +1937,47 @@
           oninput={(e) => updateStyle({ bgOpacity: Number(e.currentTarget.value) })}
         />
 
+        <label class="style-row">
+          <span>Max Rows</span>
+          <span class="style-num-wrap">
+            <input
+              type="text"
+              inputmode="numeric"
+              class="style-num-input"
+              aria-label="Max Rows"
+              value={subtitleStyle.maxLines}
+              onchange={(e) => commitStyleInt('maxLines', e.currentTarget)}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') {
+                  commitStyleInt('maxLines', e.currentTarget);
+                  e.currentTarget.blur();
+                }
+              }}
+            />
+          </span>
+        </label>
+
+        <label class="style-row">
+          <span>Row Duration</span>
+          <span class="style-num-wrap">
+            <input
+              type="text"
+              inputmode="numeric"
+              class="style-num-input"
+              aria-label="Row Duration"
+              value={subtitleStyle.lineExpireSec}
+              onchange={(e) => commitStyleInt('lineExpireSec', e.currentTarget)}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') {
+                  commitStyleInt('lineExpireSec', e.currentTarget);
+                  e.currentTarget.blur();
+                }
+              }}
+            />
+            <span class="style-unit">s</span>
+          </span>
+        </label>
+
         <div class="style-preview-wrap">
           <span
             class="style-sample"
@@ -1862,91 +1990,7 @@
       </div>
     </CollapsibleCard>
   {:else}
-    <CollapsibleCard
-      title="Cloud Provider API Keys"
-      bind:open={openSections.cloudApi}
-    >
-      <label class="field">
-        <span>Cloud Provider</span>
-        <select
-          value={settingsProvider}
-          disabled={!settingsLoaded || savingApiKey || googleModelsLoading}
-          onchange={(e) => selectSettingsProvider(e.currentTarget.value as CloudProvider)}
-        >
-          {#each CLOUD_PROVIDERS as option (option.id)}
-            <option value={option.id}>{option.label}</option>
-          {/each}
-        </select>
-      </label>
-
-      <label class="field">
-        <span>API Key</span>
-        <div class="api-key-row">
-          <input
-            type={showApiKey ? 'text' : 'password'}
-            bind:value={apiKeyInput}
-            placeholder={settingsKey ? 'API key saved' : 'Enter API key'}
-            autocomplete="off"
-            spellcheck="false"
-            disabled={!settingsLoaded || isBusy || deleting || savingApiKey || googleModelsLoading}
-            oninput={() => {
-              apiKeyStatus = '';
-              apiKeyError = '';
-            }}
-            onkeydown={(e) => e.key === 'Enter' && updateApiKey()}
-          />
-          <button
-            type="button"
-            class="secondary-btn"
-            onclick={() => (showApiKey = !showApiKey)}
-          >
-            {showApiKey ? 'Hide' : 'Show'}
-          </button>
-        </div>
-      </label>
-
-      <div class="port-actions">
-        <button
-          type="button"
-          class="secondary-btn"
-          disabled={isBusy || deleting || savingApiKey || googleModelsLoading || !apiKeyInput.trim()}
-          onclick={() => updateApiKey()}
-        >
-          {savingApiKey ? 'Saving…' : settingsProvider === 'google' ? 'Save & Fetch Models' : 'Save Key'}
-        </button>
-        <button
-          type="button"
-          class="secondary-btn danger"
-          disabled={isBusy || deleting || savingApiKey || googleModelsLoading || (!settingsKey && !apiKeyInput.trim())}
-          onclick={() => updateApiKey(true)}
-        >
-          Clear
-        </button>
-      </div>
-
-      {#if apiKeyError}
-        <small class="port-error" role="alert">{apiKeyError}</small>
-      {:else if apiKeyStatus}
-        <small class="hint" role="status">{apiKeyStatus}</small>
-      {/if}
-      {#if settingsProvider === 'google' && googleModelsError}
-        <small class="port-error">{googleModelsError}</small>
-      {/if}
-
-      <small class="hint">
-        <a
-          class="ext-link"
-          href={apiKeyLinks[settingsProvider]}
-          target="_blank"
-          rel="noreferrer"
-        >
-          Get an API key
-        </a>
-        Keys are stored locally. Cloud providers receive tab audio during capture.
-      </small>
-    </CollapsibleCard>
-
-    <CollapsibleCard title="Native Server Connection" bind:open={openSections.serverConnection}>
+    <CollapsibleCard title="Server Connection" bind:open={openSections.serverConnection}>
       <div class="server-row">
         <span class="server-pill" data-health={serverHealth}>
           {#if serverHealth === 'online'}
@@ -2018,6 +2062,186 @@
     </CollapsibleCard>
 
     <CollapsibleCard
+      title="Cloud Provider"
+      bind:open={openSections.cloudApi}
+    >
+      <label class="field">
+        <span>Cloud Provider</span>
+        <select
+          value={settingsProvider}
+          disabled={!settingsLoaded || apiKeyPending}
+          onchange={(e) => selectSettingsProvider(e.currentTarget.value as CloudProvider)}
+        >
+          {#each CLOUD_PROVIDERS as option (option.id)}
+            <option value={option.id}>{option.label}</option>
+          {/each}
+        </select>
+      </label>
+
+      <label class="field">
+        <span>API Key</span>
+        <div class="api-key-row">
+          <input
+            type={showApiKey ? 'text' : 'password'}
+            bind:value={apiKeyInput}
+            placeholder={settingsKey ? 'API key saved' : 'Enter API key'}
+            autocomplete="off"
+            spellcheck="false"
+            disabled={!settingsLoaded || isBusy || deleting || apiKeyPending}
+            oninput={() => {
+              apiKeyStatus = '';
+              apiKeyError = '';
+            }}
+            onkeydown={(e) => e.key === 'Enter' && updateApiKey()}
+          />
+          <button
+            type="button"
+            class="secondary-btn"
+            onclick={() => (showApiKey = !showApiKey)}
+          >
+            {showApiKey ? 'Hide' : 'Show'}
+          </button>
+        </div>
+      </label>
+
+      <div class="port-actions api-key-actions">
+        <button
+          type="button"
+          class="secondary-btn"
+          disabled={!settingsLoaded || isBusy || deleting || apiKeyPending || !apiKeyInput.trim()}
+          onclick={handleTestConnection}
+        >
+          {testingApiKey ? 'Testing…' : 'Test Connection'}
+        </button>
+        <button
+          type="button"
+          class="secondary-btn"
+          disabled={isBusy || deleting || apiKeyPending || !apiKeyInput.trim()}
+          onclick={() => updateApiKey()}
+        >
+          {savingApiKey ? 'Saving…' : settingsProvider === 'google' ? 'Save & Fetch Models' : 'Save Key'}
+        </button>
+        <button
+          type="button"
+          class="secondary-btn danger"
+          disabled={isBusy || deleting || apiKeyPending || (!settingsKey && !apiKeyInput.trim())}
+          onclick={() => updateApiKey(true)}
+        >
+          Clear
+        </button>
+      </div>
+
+      {#if apiKeyError}
+        <small class="port-error" role="alert">{apiKeyError}</small>
+      {:else if apiKeyStatus}
+        <small class="hint" role="status">{apiKeyStatus}</small>
+      {/if}
+      {#if settingsProvider === 'google' && googleModelsError}
+        <small class="port-error">{googleModelsError}</small>
+      {/if}
+
+      <small class="hint">
+        <a
+          class="ext-link"
+          href={apiKeyLinks[settingsProvider]}
+          target="_blank"
+          rel="noreferrer"
+        >
+          Get an API key
+        </a>
+        Keys are stored locally. Cloud providers receive tab audio during capture.
+      </small>
+    </CollapsibleCard>
+
+    <CollapsibleCard
+      title="Model Runners"
+      meta={runnersMeta}
+      bind:open={openSections.modelRunners}
+    >
+      {#if serverHealth !== 'online'}
+        <span class="hint">Start native server to view or manage model runners.</span>
+      {:else if runners.length === 0}
+        <span class="hint">Rebuild and restart the native server to manage model runners.</span>
+      {:else}
+        <div class="downloaded-list">
+          {#each runners as runner (runner.id)}
+            {@const chosenBackend = selectedRunnerBackends[runner.id] ?? 'auto'}
+            {@const installActionLabel = !runner.installed
+              ? 'Install'
+              : chosenBackend !== 'auto' && chosenBackend !== runner.activeBackend
+                ? 'Switch'
+                : 'Update'}
+            <div class="runner-row">
+              <div class="downloaded-row">
+                <div class="downloaded-info">
+                  <span class="downloaded-name" title={runner.id}>{runner.label}</span>
+                  <span class="downloaded-sub">
+                    {runner.roles.join(' · ')}
+                    {#if runner.installed}
+                      {#if runner.activeBackend}
+                        · {formatRunnerBackendLabel(runner.activeBackend)}
+                      {/if}
+                      {#if runner.version}
+                        · {runner.version}
+                      {/if}
+                      {#if typeof runner.bytes === 'number'}
+                        · {formatBytes(runner.bytes)}
+                      {/if}
+                    {:else}
+                      · Not installed
+                    {/if}
+                  </span>
+                </div>
+                {#if runner.bundled}
+                  <span class="pill-ok">Bundled</span>
+                {/if}
+              </div>
+
+              {#if !runner.bundled}
+                <div class="runner-controls">
+                  <select
+                    class="runner-select"
+                    aria-label={`${runner.label} backend`}
+                    value={chosenBackend}
+                    disabled={isBusy || deleting}
+                    onchange={(e) => {
+                      selectedRunnerBackends = {
+                        ...selectedRunnerBackends,
+                        [runner.id]: sanitizeRunnerBackend(e.currentTarget.value),
+                      };
+                    }}
+                  >
+                    {#each runner.supportedBackends as backend (backend)}
+                      <option value={backend}>{formatRunnerBackendLabel(backend)}</option>
+                    {/each}
+                  </select>
+                  <button
+                    type="button"
+                    class="secondary-btn"
+                    disabled={isBusy || deleting}
+                    onclick={() => handleInstallRunner(runner)}
+                  >
+                    {installActionLabel}
+                  </button>
+                  {#if runner.installed && runner.managed}
+                    <button
+                      type="button"
+                      class="secondary-btn danger"
+                      disabled={isBusy || deleting}
+                      onclick={() => handleDeleteRunner(runner)}
+                    >
+                      {deletingFilename === `runner:${runner.id}` ? 'Deleting...' : 'Delete'}
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </CollapsibleCard>
+
+    <CollapsibleCard
       title="Model List"
       meta={`${visibleModels.length} shown`}
       bind:open={openSections.modelList}
@@ -2034,8 +2258,11 @@
               type="checkbox"
               class="catalog-toggle"
               checked={isVisible}
-              disabled={isBusy || deleting || (isVisible && visibleModels.length <= 1)}
-              onchange={() => toggleBuiltinVisibility(model.id)}
+              disabled={isBusy || deleting || savingCatalog || (isVisible && visibleModels.length <= 1)}
+              onchange={(event) => {
+                event.currentTarget.checked = isVisible;
+                toggleBuiltinVisibility(model.id);
+              }}
             />
           </label>
         {/each}
@@ -2049,13 +2276,17 @@
               <div class="catalog-info">
                 <span class="downloaded-name">{custom.label}</span>
                 <span class="downloaded-sub">
-                  {custom.repo ? `${custom.repo} · ` : ''}{custom.filename}
+                  {#if custom.variants}
+                    {custom.repo} · {custom.variants.length} {custom.variants.length === 1 ? 'variant' : 'variants'}
+                  {:else}
+                    {custom.repo ? `${custom.repo} · ` : ''}{custom.filename}
+                  {/if}
                 </span>
               </div>
               <button
                 type="button"
                 class="secondary-btn danger"
-                disabled={isBusy || deleting}
+                disabled={isBusy || deleting || savingCatalog}
                 onclick={() => handleRemoveCustomModel(custom.id)}
               >
                 Remove
@@ -2066,63 +2297,146 @@
       {/if}
 
       <div class="catalog-subhead">Add Custom Model</div>
-      <div class="catalog-form">
-        <input
-          type="text"
-          bind:value={newCustomLabel}
-          placeholder="Display name (optional)"
-          disabled={isBusy || deleting}
-        />
-        <input
-          type="text"
-          bind:value={newCustomDesc}
-          placeholder="Good for... (optional)"
-          disabled={isBusy || deleting}
-        />
-        <input
-          type="text"
-          bind:value={newCustomRepo}
-          placeholder="HF repo, e.g. ggerganov/whisper.cpp (optional)"
-          disabled={isBusy || deleting}
-        />
-        <input
-          type="text"
-          bind:value={newCustomFilename}
-          placeholder="Filename (.bin), e.g. ggml-large-v3-q8_0.bin"
-          disabled={isBusy || deleting}
-          onkeydown={(e) => e.key === 'Enter' && handleAddCustomModel()}
-        />
-
-        {#if unlistedLocalFiles.length > 0}
-          <div class="chips">
-            {#each unlistedLocalFiles as file (file.filename)}
-              <button
-                type="button"
-                class="chip"
-                data-selected={newCustomFilename.trim() === file.filename}
-                disabled={isBusy || deleting}
-                onclick={() => (newCustomFilename = file.filename)}
-              >
-                {file.filename} ({formatBytes(file.bytes)})
-              </button>
-            {/each}
-          </div>
+      <form class="catalog-form" aria-busy={checkingModel} onsubmit={handleCheckCustomModel}>
+        <label class="hint" for="custom-model-url">Hugging Face model URL</label>
+        <div class="catalog-url">
+          <input
+            id="custom-model-url"
+            type="text"
+            inputmode="url"
+            autocomplete="off"
+            spellcheck={false}
+            bind:value={customModelUrl}
+            placeholder="https://huggingface.co/owner/model"
+            disabled={isBusy || deleting || savingCatalog}
+            oninput={clearModelPreview}
+          />
+          <button
+            type="submit"
+            class="secondary-btn"
+            disabled={isBusy || deleting || savingCatalog || checkingModel || !customModelUrl.trim()}
+          >
+            {checkingModel ? 'Checking…' : 'Check'}
+          </button>
+        </div>
+        {#if modelCheckError}
+          <small class="port-error" role="alert">{modelCheckError}</small>
         {/if}
+      </form>
 
-        <div class="catalog-actions">
+      {#if huggingFacePreview}
+        <div class="catalog-preview">
+          <strong>{huggingFacePreview.repo}</strong>
+          <dl class="catalog-details">
+            {#if huggingFacePreview.task}
+              <dt>Task</dt><dd>{huggingFacePreview.task.replaceAll('-', ' ')}</dd>
+            {/if}
+            {#if huggingFacePreview.library}
+              <dt>Library</dt><dd>{huggingFacePreview.library}</dd>
+            {/if}
+            {#if huggingFacePreview.license}
+              <dt>License</dt><dd>{huggingFacePreview.license}</dd>
+            {/if}
+            {#if huggingFacePreview.languages.length}
+              <dt>Languages</dt><dd>{huggingFacePreview.languages.join(', ')}</dd>
+            {/if}
+            {#if huggingFacePreview.parameters}
+              <dt>Parameters</dt>
+              <dd>{new Intl.NumberFormat(undefined, { notation: 'compact' }).format(huggingFacePreview.parameters)}</dd>
+            {/if}
+            {#if huggingFacePreview.formats.length}
+              <dt>Weights</dt><dd>{huggingFacePreview.formats.join(', ')}</dd>
+            {/if}
+            <dt>Quantization / precision</dt>
+            <dd>{huggingFacePreview.precisions.join(', ') || 'Not reported by Hugging Face'}</dd>
+          </dl>
+
+          {#if huggingFacePreview.variants.length}
+            <ul class="catalog-list catalog-variants" aria-label="Quantization files">
+              {#each huggingFacePreview.variants as variant (variant.id)}
+                <li>
+                  <span title={variant.filename}>{variant.filename}</span>
+                  <small class="hint">{variant.label} · {variant.sizeLabel}</small>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          {#if importUnavailable}
+            <small class="hint">{importUnavailable}</small>
+          {:else if addableVariants.length < huggingFacePreview.variants.length}
+            <small class="hint">Files whose names are already used in the model list will be skipped.</small>
+          {/if}
           <button
             type="button"
             class="secondary-btn"
-            disabled={isBusy || deleting || !newCustomFilename.trim()}
-            onclick={handleAddCustomModel}
+            disabled={isBusy || deleting || savingCatalog || Boolean(importUnavailable)}
+            onclick={handleAddHuggingFaceModel}
           >
-            Add to List
+            {savingCatalog ? 'Saving…' : 'Add to List'}
           </button>
-          {#if catalogError}
-            <small class="port-error">{catalogError}</small>
-          {/if}
         </div>
-      </div>
+      {/if}
+
+      <details class="catalog-local">
+        <summary class="hint">Add a model by filename</summary>
+        <form class="catalog-form" onsubmit={handleAddModelByFilename}>
+          <input
+            type="text"
+            bind:value={newCustomFilename}
+            aria-label="Model .bin filename"
+            placeholder="ggml-large-v3-q8_0.bin"
+            disabled={isBusy || deleting || savingCatalog}
+          />
+          {#if unlistedLocalFiles.length > 0}
+            <div class="chips">
+              {#each unlistedLocalFiles as file (file.filename)}
+                <button
+                  type="button"
+                  class="chip"
+                  data-selected={newCustomFilename.trim() === file.filename}
+                  disabled={isBusy || deleting || savingCatalog}
+                  onclick={() => (newCustomFilename = file.filename)}
+                >
+                  {file.filename} ({formatBytes(file.bytes)})
+                </button>
+              {/each}
+            </div>
+          {/if}
+          <input
+            type="text"
+            bind:value={newCustomRepo}
+            aria-label="Hugging Face repo (optional)"
+            placeholder="Hugging Face repo (optional)"
+            disabled={isBusy || deleting || savingCatalog}
+          />
+          <input
+            type="text"
+            bind:value={newCustomLabel}
+            aria-label="Display name (optional)"
+            placeholder="Display name (optional)"
+            disabled={isBusy || deleting || savingCatalog}
+          />
+          <input
+            type="text"
+            bind:value={newCustomDesc}
+            aria-label="Description (optional)"
+            placeholder="Description (optional)"
+            disabled={isBusy || deleting || savingCatalog}
+          />
+          <div>
+            <button
+              type="submit"
+              class="secondary-btn"
+              disabled={isBusy || deleting || savingCatalog || !newCustomFilename.trim()}
+            >
+              Add model
+            </button>
+          </div>
+        </form>
+      </details>
+      {#if catalogError}
+        <small class="port-error" role="alert">{catalogError}</small>
+      {/if}
     </CollapsibleCard>
 
     <CollapsibleCard
@@ -2217,7 +2531,11 @@
     disabled={deleting || isDownloading}
     onclick={isCapturingState ? handleStop : handleStart}
   >
-    {isCapturingState ? 'Stop Subtitles' : 'Start Subtitles on Active Tab'}
+    {statusState.status === 'loading'
+      ? 'Cancel'
+      : isCapturingState
+        ? 'Stop Subtitles'
+        : 'Start Subtitles on Active Tab'}
   </button>
 </main>
 
@@ -2331,6 +2649,35 @@
     border-radius: 6px;
     border: 1px solid #222838;
     background: #11151d;
+  }
+
+  .runner-row {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid #222838;
+    background: #11151d;
+  }
+
+  .runner-row .downloaded-row {
+    padding: 0;
+    border: none;
+    background: transparent;
+  }
+
+  .runner-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .runner-select {
+    flex: 1;
+    min-width: 0;
+    padding: 4px 7px;
+    font-size: 11px;
   }
 
   .downloaded-info {
@@ -2625,11 +2972,59 @@
     gap: 6px;
   }
 
-  .catalog-actions {
+  .catalog-url {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
+  }
+
+  .catalog-url button {
+    flex: none;
+  }
+
+  .catalog-preview {
+    display: grid;
+    justify-items: start;
+    gap: 6px;
+    padding: 8px;
+    border: 1px solid #222838;
+    border-radius: 6px;
+    background: #11151d;
+    font-size: 11px;
+    overflow-wrap: anywhere;
+  }
+
+  .catalog-details {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 3px 8px;
+    margin: 0;
+  }
+
+  .catalog-details dt {
+    color: #8c95a6;
+  }
+
+  .catalog-details dd {
+    margin: 0;
+  }
+
+  .catalog-variants {
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .catalog-variants li {
+    display: grid;
+  }
+
+  .catalog-local summary {
+    cursor: pointer;
+  }
+
+  .catalog-local form {
+    margin-top: 6px;
   }
 
   select,
@@ -2682,6 +3077,27 @@
     padding: 6px;
     border-bottom: 1px solid #1e2330;
     background: #11151d;
+  }
+
+  .dropdown-group-label {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 5px 9px 4px;
+    border-bottom: 1px solid #1e2330;
+    background: #11151d;
+    font-size: 10px;
+    font-weight: 600;
+    color: #93c5fd;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .option-empty {
+    padding: 12px 9px;
+    text-align: center;
+    font-size: 11px;
+    color: #8c95a6;
   }
 
   .pill-live {
@@ -2793,6 +3209,10 @@
     gap: 6px;
   }
 
+  .api-key-actions {
+    flex-wrap: wrap;
+  }
+
   .port-error {
     color: #fca5a5;
     font-size: 11px;
@@ -2822,6 +3242,38 @@
   .style-val {
     color: #93c5fd;
     font-variant-numeric: tabular-nums;
+  }
+
+  .style-num-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 7px;
+    border: 1px solid #2b3140;
+    border-radius: 6px;
+    background: #181b22;
+  }
+
+  .style-num-wrap:focus-within {
+    border-color: #60a5fa;
+  }
+
+  .style-num-wrap input[type='text'].style-num-input {
+    width: 28px;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: #eef1f6;
+    font-size: 11px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    outline: none;
+  }
+
+  .style-unit {
+    font-size: 11px;
+    color: #8c95a6;
   }
 
   .color-grid {
