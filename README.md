@@ -7,12 +7,12 @@ Real-time speech transcription and translation subtitles captured directly from 
 ## Features
 
 - **100% Local GPU Inference:** Captures active tab audio at 16 kHz and transcribes locally on Vulkan (Linux/Windows) or Metal (macOS).
-- **Local model selection.** Choose Whisper Large v3 (default) or the Japanese-only Kotoba Whisper v2.2. The extension fetches each model’s available GGML quantizations and file sizes from Hugging Face and caches the list locally. Installed variants stay selectable offline. In **Settings → Model List**, paste a Hugging Face model page URL and click **Check** to review its details and weight variants. Click **Add to List** for a compatible whisper.cpp GGML model. To register a file already in the server’s model folder, use **Add a model by filename**.
-- **Cloud transcription.** Use your own API key for Google Gemini, Soniox, or ElevenLabs. The native server streams captured tab audio to the selected provider.
-- **Direct speech-to-English translation (S2TT).** Whisper Large v3 and compatible custom models offer **Target Language → English (Direct S2TT)**.
+- **Unified ASR Model Selection:** Searchable, provider-grouped **ASR Model** dropdown (**Local** first, cloud models sorted A–Z). Use Whisper Large v3 (default), Kotoba Whisper v2.2 (Japanese), or import Hugging Face / local `.bin` models in **Settings → Model List**; optionally connect your own API key for **Google Gemini**, **Soniox**, or **ElevenLabs**.
+- **Flexible Translation (`Translation Model`):** Choose `Disabled` (transcribe only), `Built-in ASR` (direct English translation on Whisper Large v3, or multi-language direct S2TT on supported Gemini models), or `Hy-MT3 (1.8B)` (local GGUF translator via `llama.cpp`) to translate any local or cloud ASR model—including Whisper Large v3—into any supported target language.
 - **Japanese Furigana:** Automatic kanji reading annotations powered by embedded `lindera` (IPADIC).
-- **Streaming Speaker Diarization:** Optional ONNX speaker labeling (`Nemotron-3`) with stacked multi-speaker subtitle lines (up to 3 lines) when multiple people speak.
-- **Customizable Overlay & Persistence:** Adjust font size, colors, and background opacity on the **Display** tab; model downloads run in the background extension service worker with `MB/s` speed, live progress, and cancel support.
+- **Speech Pipeline & Speaker Diarization:** Configurable **Speech Detection** (`Silero VAD v5` or `RMS Energy`), **Endpoint Detection** (`Silence Pause` or `Fixed Window`), and optional streaming **Diarization Model** (`Nemotron-3 Sortformer`) with stacked multi-speaker subtitle rows.
+- **On-Demand Runners & Auto-Downloads:** Missing models and runtimes (**Model Runners**: `llama.cpp` and `ONNX Runtime`, manageable in **Settings → Model Runners**) download automatically on first start via parallel HTTP Range requests with live progress, `MB/s` speed, and **Cancel** support.
+- **Customizable Overlay:** Adjust font size, colors, background opacity, **Max Rows** (`1–5`), and **Row Duration** (`1–15s`) in **Display → Subtitle Style**.
 
 ---
 
@@ -48,10 +48,8 @@ Download the Chrome extension zip and the desktop server archive for your OS fro
 ### 3. Capture Live Subtitles
 
 1. Open a tab with audio (e.g., YouTube or Twitch) and click the **Local Live Subtitles** extension icon.
-2. Confirm the native server is online and choose a **Transcription Provider**. For **Local Whisper**, select a model and quantization level, then click **Download**. For a cloud provider, open **Settings → Cloud Provider API Keys**, select the provider, and enter its API key. Use **Test Connection** to check the key before saving it. Return to **Model** to choose the provider for capture.
-3. Choose the **Spoken Language** (and **Target Language** if supported), then click **Start Subtitles on Active Tab**.
-
-Soniox and ElevenLabs use realtime speech-to-text. For ElevenLabs, choose a real-time model in **Model → ElevenLabs Model**. Use **Refresh** to update the list from ElevenLabs. To translate either provider’s subtitles, select **Hy-MT3** under **Translation** and download the local translator.
+2. Confirm the native server is online and choose an **ASR Model** from the searchable dropdown. For local models, adjust the **Quantization** slider if desired. For cloud models (**Google Gemini**, **Soniox**, or **ElevenLabs**), open **Settings → Cloud Provider API Keys**, add your API key, and use **Test Connection** to verify it.
+3. Choose the **Spoken Language**, optional **Diarization Model**, and **Translation Model** (`Disabled`, `Built-in ASR`, or `Hy-MT3 (1.8B)` + **Target Language**), then click **Start Subtitles on Active Tab**. Any missing model weights or runners (`llama.cpp`, `ONNX Runtime`) download automatically on first start (with **Cancel** support).
 
 When a provider connection fails, open **Network** in the desktop app and retry **Test Connection** from the extension. The log shows recent requests, outcomes, and timings. **Copy Log** copies those details for troubleshooting.
 
@@ -109,4 +107,4 @@ Load `extension/.output/chrome-mv3/` via `chrome://extensions` → **Load unpack
 
 This project's source code is licensed under the [MIT License](LICENSE).
 
-AI models downloaded on demand at runtime (including OpenAI Whisper GGML weights, Kotoba-Whisper, Silero VAD, and NVIDIA Nemotron-3 Diarization ONNX) are subject to their respective upstream model licenses.
+AI models and runtimes downloaded on demand at runtime (including OpenAI Whisper GGML weights, Kotoba-Whisper, Hy-MT3 GGUF weights, Silero VAD, NVIDIA Nemotron-3 Diarization ONNX, llama.cpp, and ONNX Runtime) are subject to their respective upstream licenses.
